@@ -1,0 +1,4 @@
+/walrus
+*.db
+.walrus/
+.env
