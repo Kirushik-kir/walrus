@@ -25,7 +25,7 @@ var DefaultNodes = map[string]int{
 
 const (
 	defaultDBUser     = "postgres"
-	defaultDBPassword = "postgres"
+	defaultDBPassword = "walrus"
 	defaultDBName     = "postgres"
 	defaultDBHost     = "localhost"
 	defaultConnectSec = 5
