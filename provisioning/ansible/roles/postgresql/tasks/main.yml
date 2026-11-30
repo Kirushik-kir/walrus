@@ -1,0 +1,100 @@
+- name: "postgresql | каталог для ключа PGDG"
+  ansible.builtin.file:
+    path: "{{ walrus_pgdg_key_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "postgresql | ключ PGDG"
+  ansible.builtin.get_url:
+    url: "{{ walrus_pgdg_key_url }}"
+    dest: "{{ walrus_pgdg_key_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "postgresql | подключить репозиторий PGDG (deb822)"
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/pgdg.sources
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ ansible_managed }}
+      Types: deb
+      URIs: {{ walrus_pgdg_repo_url }}
+      Suites: {{ ansible_distribution_release }}-pgdg
+      Components: main
+      Signed-By: {{ walrus_pgdg_key_path }}
+  register: walrus_pgdg_repo
+
+- name: "postgresql | обновить кэш apt после подключения PGDG"
+  ansible.builtin.apt:
+    update_cache: true
+  when: walrus_pgdg_repo is changed
+
+#кладём ДО установки postgresql-common: его postinst делает initdb и создаёт
+#кластер "main". нам он не нужен - кластером управляет Patroni.
+- name: "postgresql | каталог конфигурации postgresql-common"
+  ansible.builtin.file:
+    path: /etc/postgresql-common
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "postgresql | запретить автосоздание дефолтного кластера"
+  ansible.builtin.copy:
+    dest: /etc/postgresql-common/createcluster.conf
+    owner: root
+    group: root
+    mode: "0644"
+    force: true
+    content: |
+      # {{ ansible_managed }}
+      #кластером управляет Patroni, дефолтный кластер Debian не нужен
+      create_main_cluster = false
+
+- name: "postgresql | установить PostgreSQL {{ walrus_pg_major }}"
+  ansible.builtin.apt:
+    name: "{{ walrus_pg_packages }}"
+    state: present
+    install_recommends: false
+    dpkg_options: "force-confdef,force-confold"
+
+- name: "postgresql | каталог PGDATA"
+  ansible.builtin.file:
+    path: "{{ walrus_pg_data_dir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: "postgresql | каталог логов"
+  ansible.builtin.file:
+    path: "{{ walrus_pg_log_dir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+
+- name: "postgresql | проверить наличие бинарников"
+  ansible.builtin.stat:
+    path: "{{ walrus_pg_bin_dir }}/postgres"
+  register: walrus_pg_binary
+
+- name: "postgresql | убедиться, что установлена нужная версия"
+  ansible.builtin.assert:
+    that:
+      - walrus_pg_binary.stat.exists
+    fail_msg: "Не найден {{ walrus_pg_bin_dir }}/postgres - проверьте установку PostgreSQL {{ walrus_pg_major }}"
+    quiet: true
+
+- name: "postgresql | дефолтный кластер Debian не должен работать (только systemd)"
+  ansible.builtin.systemd:
+    name: postgresql
+    state: stopped
+    enabled: false
+  when: walrus_manage_services | bool
+  failed_when: false

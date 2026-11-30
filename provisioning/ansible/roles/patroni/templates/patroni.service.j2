@@ -1,0 +1,21 @@
+#{{ ansible_managed }}
+#unit для запуска на реальном хосте (в контейнере не используется - там
+#процессы поднимает entrypoint в foreground)
+[Unit]
+Description=Patroni - PostgreSQL HA (Walrus lab)
+Documentation=https://patroni.readthedocs.io/
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User={{ walrus_patroni_user }}
+Group={{ walrus_patroni_group }}
+ExecStart={{ walrus_patroni_bin }} {{ walrus_patroni_config_dir }}/patroni.yml
+KillMode=process
+KillSignal=SIGTERM
+TimeoutSec=30
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

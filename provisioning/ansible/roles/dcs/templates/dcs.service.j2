@@ -1,0 +1,20 @@
+#{{ ansible_managed }}
+#unit для запуска на реальном хосте (в контейнере не используется - там
+#процесс поднимает entrypoint в foreground)
+[Unit]
+Description=DCS ({{ walrus_dcs_name }}) - Walrus lab
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+User={{ walrus_dcs_user }}
+Group={{ walrus_dcs_group }}
+ExecStart={{ walrus_dcs_profile.binary }} --config-file={{ walrus_dcs_config_dir }}/dcs.conf.yml
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

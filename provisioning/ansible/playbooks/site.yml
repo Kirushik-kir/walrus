@@ -1,0 +1,38 @@
+#точка входа провижининга узла.
+#cd provisioning/ansible
+#ansible-playbook playbooks/site.yml                                   # накатка на хост(ы)
+#ansible-playbook playbooks/site.yml -e walrus_become=false             # сборка образа
+#роль узла задаётся переменной walrus_node_role:
+#all      - всё в одном (так собирается docker-образ)
+#dcs      - только DCS
+#patroni  - PostgreSQL + Patroni
+#haproxy  - только балансировщик
+- name: "Walrus :: провижининг узла лаборатории"
+  hosts: all
+  become: "{{ walrus_become | default(true) }}"
+  gather_facts: true
+  any_errors_fatal: true
+
+  vars_files:
+    - ../group_vars/all.yml
+
+  roles:
+    - role: common
+    - role: postgresql
+      when: walrus_node_role in ['all', 'patroni']
+    - role: patroni
+      when: walrus_node_role in ['all', 'patroni']
+    - role: dcs
+      when: walrus_node_role in ['all', 'dcs']
+    - role: haproxy
+      when: walrus_node_role in ['all', 'haproxy']
+
+  post_tasks:
+    - name: "Walrus :: состав установленного"
+      ansible.builtin.debug:
+        msg:
+          - "узел: {{ inventory_hostname }} (роль: {{ walrus_node_role }})"
+          - "PGDATA: {{ walrus_pg_data_dir }}"
+          - "DCS: {{ walrus_dcs_name }} ({{ walrus_dcs_hosts | join(', ') }})"
+          - "systemd-сервисы: {{ walrus_manage_services }}"
+          - "sysctl: {{ walrus_configure_host }}"

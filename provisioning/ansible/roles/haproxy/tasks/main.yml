@@ -1,0 +1,36 @@
+- name: "haproxy | установить пакет"
+  ansible.builtin.apt:
+    name: "{{ walrus_haproxy_packages }}"
+    state: present
+    install_recommends: false
+    dpkg_options: "force-confdef,force-confold"
+
+- name: "haproxy | каталог для runtime-сокета"
+  ansible.builtin.file:
+    path: "{{ walrus_haproxy_runtime_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "haproxy | конфигурация"
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: "{{ walrus_haproxy_config }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart haproxy
+
+- name: "haproxy | проверить конфигурацию"
+  ansible.builtin.command:
+    cmd: haproxy -c -f {{ walrus_haproxy_config }}
+  changed_when: false
+  when: walrus_configure_host | bool
+
+- name: "haproxy | включить в автозапуск (только при наличии systemd)"
+  ansible.builtin.systemd:
+    name: haproxy
+    enabled: true
+    daemon_reload: true
+  when: walrus_manage_services | bool

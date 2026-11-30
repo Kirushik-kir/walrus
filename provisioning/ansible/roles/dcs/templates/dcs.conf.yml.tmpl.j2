@@ -1,0 +1,38 @@
+#{{ ansible_managed }}
+#=============================================================================
+#ШАБЛОН конфигурации DCS (профиль {{ walrus_dcs_name }}).
+#При старте контейнера provisioning/docker/entrypoint-dcs.sh рендерит его
+#в {{ walrus_dcs_config_dir }}/dcs.conf.yml, подставляя:
+#${WALRUS_DCS_NAME}                  - имя члена кластера (dcs1/2/3)
+#${WALRUS_DCS_INITIAL_CLUSTER_STATE} - new (пустой data-dir) | existing (рестарт)
+#Остальное статично.
+#=============================================================================
+
+
+name: "${WALRUS_DCS_NAME}"
+data-dir: {{ walrus_dcs_data_dir }}
+
+listen-client-urls: "http://0.0.0.0:{{ walrus_dcs_client_port }}"
+advertise-client-urls: "http://${WALRUS_DCS_NAME}:{{ walrus_dcs_client_port }}"
+
+listen-peer-urls: "http://0.0.0.0:{{ walrus_dcs_peer_port }}"
+initial-advertise-peer-urls: "http://${WALRUS_DCS_NAME}:{{ walrus_dcs_peer_port }}"
+
+initial-cluster: "{% for host in walrus_dcs_hosts %}{{ host }}=http://{{ host }}:{{ walrus_dcs_peer_port }}{% if not loop.last %},{% endif %}{% endfor %}"
+initial-cluster-token: "{{ walrus_dcs_cluster_token }}"
+initial-cluster-state: "${WALRUS_DCS_INITIAL_CLUSTER_STATE}"
+
+quota-backend-bytes: {{ walrus_dcs_quota_backend_bytes }}
+auto-compaction-mode: periodic
+auto-compaction-retention: "1h"
+
+logger: zap
+log-level: {{ walrus_dcs_log_level }}
+log-outputs:
+  - stderr
+
+#v2 API не нужен: Patroni 3.x работает с etcd через v3.
+#HTTP-gateway для v3 в etcd 3.4 по умолчанию выключен, поэтому его нужно
+#включить явно: иначе Patroni получает 404 на /v3/... и зависает на etcd.
+enable-v2: false
+enable-grpc-gateway: true

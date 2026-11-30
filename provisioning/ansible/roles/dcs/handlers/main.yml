@@ -1,0 +1,5 @@
+- name: restart dcs
+  ansible.builtin.service:
+    name: dcs
+    state: restarted
+  when: walrus_manage_services | bool

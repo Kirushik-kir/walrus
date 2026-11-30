@@ -2,3 +2,4 @@
 *.db
 .walrus/
 .env
+.DS_Store

@@ -1,0 +1,81 @@
+- name: "dcs | проверить, что профиль DCS известен"
+  ansible.builtin.assert:
+    that:
+      - walrus_dcs_name in walrus_dcs_profiles
+    fail_msg: >-
+      Неизвестный DCS '{{ walrus_dcs_name }}'.
+      Доступны: {{ walrus_dcs_profiles.keys() | list | join(', ') }}
+    quiet: true
+
+- name: "dcs | установить пакеты DCS ({{ walrus_dcs_name }})"
+  ansible.builtin.apt:
+    name: "{{ walrus_dcs_profile.packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: "{{ walrus_apt_cache_valid_time }}"
+    install_recommends: false
+    dpkg_options: "force-confdef,force-confold"
+
+#пакет Debian создаёт пользователя сам, но роль должна быть самодостаточной
+- name: "dcs | группа {{ walrus_dcs_group }}"
+  ansible.builtin.group:
+    name: "{{ walrus_dcs_group }}"
+    system: true
+    state: present
+
+- name: "dcs | пользователь {{ walrus_dcs_user }}"
+  ansible.builtin.user:
+    name: "{{ walrus_dcs_user }}"
+    group: "{{ walrus_dcs_group }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    home: "{{ walrus_dcs_data_dir }}"
+    state: present
+
+- name: "dcs | каталоги данных и конфигурации"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ walrus_dcs_user }}"
+    group: "{{ walrus_dcs_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ walrus_dcs_config_dir }}", mode: "0750" }
+    - { path: "{{ walrus_dcs_data_dir }}", mode: "0700" }
+
+- name: "dcs | шаблон конфигурации (рендерится при старте контейнера)"
+  ansible.builtin.template:
+    src: "{{ walrus_dcs_profile.config_template }}"
+    dest: "{{ walrus_dcs_config_dir }}/dcs.conf.yml.tmpl"
+    owner: root
+    group: "{{ walrus_dcs_group }}"
+    mode: "0640"
+  notify: restart dcs
+
+- name: "dcs | unit-файл (для запуска на реальном хосте)"
+  ansible.builtin.template:
+    src: "{{ walrus_dcs_profile.service_template }}"
+    dest: /etc/systemd/system/dcs.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart dcs
+
+- name: "dcs | включить в автозапуск (только при наличии systemd)"
+  ansible.builtin.systemd:
+    name: dcs
+    enabled: true
+    daemon_reload: true
+  when: walrus_manage_services | bool
+
+- name: "dcs | версия"
+  ansible.builtin.command: "{{ walrus_dcs_profile.binary }} --version"
+  register: walrus_dcs_version
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: "dcs | показать версию"
+  ansible.builtin.debug:
+    msg: "{{ walrus_dcs_version.stdout_lines | default([]) }}"

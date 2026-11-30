@@ -1,0 +1,16 @@
+#{{ ansible_managed }}
+#Профиль DCS: etcd v3 API.
+#
+#Ключ секции - etcd3, а НЕ etcd: голый etcd в Patroni означает v2 API
+#(deprecated). Цифра 3 - часть имени ключа (etcd3 = "etcd через API v3"),
+#это НЕ суффикс протокола и НЕ шаблонная схема "dcs + 3".
+#У consul/zookeeper/raft ключи без цифры, поэтому универсального
+#"{{ walrus_dcs_name }}3" не существует - отсюда per-profile файл.
+#
+#Список хостов рендерится Jinja'ой: YAML-список из envsubst не собрать.
+etcd3:
+  hosts:
+{% for host in walrus_dcs_hosts %}
+    - "{{ host }}:{{ walrus_dcs_client_port }}"
+{% endfor %}
+  protocol: http

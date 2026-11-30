@@ -1,0 +1,7 @@
+.git
+**/.git
+**/__pycache__
+**/*.pyc
+**/*.retry
+**/.venv
+**/venv

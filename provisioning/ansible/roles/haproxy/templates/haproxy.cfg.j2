@@ -1,0 +1,61 @@
+#{{ ansible_managed }}
+#=============================================================================
+#HAProxy определяет роль узла через REST API Patroni, а не через "жив ли порт
+#5432". 5000 - только текущий лидер, 5001 - только реплики.
+#=============================================================================
+global
+    log stdout format raw local0
+    maxconn 4096
+    stats socket {{ walrus_haproxy_runtime_dir }}/admin.sock mode 660 level admin
+
+defaults
+    log     global
+    mode    tcp
+    retries 2
+    option  tcplog
+    timeout client      30m
+    timeout connect      4s
+    timeout server      30m
+    timeout check       5s
+
+#--- Статистика --------------------------------------------------------------
+listen stats
+    mode http
+    bind *:{{ walrus_haproxy_stats_port }}
+    stats enable
+    stats uri /
+    stats refresh 5s
+    stats show-legends
+    stats admin if TRUE
+
+#--- Только primary ----------------------------------------------------------
+frontend walrus_primary
+    bind *:{{ walrus_haproxy_primary_port }}
+    mode tcp
+    default_backend walrus_primary
+
+backend walrus_primary
+    mode tcp
+    option httpchk GET /primary
+    http-check expect status 200
+    default-server inter 2s fastinter 1s downinter 5s fall 3 rise 2 on-marked-down shutdown-sessions
+{% for node in walrus_pg_nodes %}
+    server {{ node }} {{ node }}:{{ walrus_pg_port }} maxconn 100 check port {{ walrus_rest_port }}
+{% endfor %}
+
+#--- Только реплики ----------------------------------------------------------
+frontend walrus_replicas
+    bind *:{{ walrus_haproxy_replica_port }}
+    mode tcp
+    balance roundrobin
+    default_backend walrus_replicas
+
+backend walrus_replicas
+    mode tcp
+    balance roundrobin
+    option httpchk GET /replica
+    http-check expect status 200
+    default-server inter 2s fastinter 1s downinter 5s fall 3 rise 2 on-marked-down shutdown-sessions
+{% for node in walrus_pg_nodes %}
+    server {{ node }} {{ node }}:{{ walrus_pg_port }} maxconn 100 check port {{ walrus_rest_port }}
+{% endfor %}

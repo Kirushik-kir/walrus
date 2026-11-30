@@ -1,0 +1,20 @@
+#АДАПТЕР DCS. роль не зависит от конкретной реализации: имя берётся из
+#walrus_dcs_name, а пакеты/бинарники/конфиг выбираются через словарь walrus_dcs_profiles.
+#чтобы перейти на другой DCS, добавьте профиль здесь и поменяйте одну переменную
+#в group_vars/all.yml (плюс, при необходимости, ключ секции в patroni.yml.tmpl.j2).
+walrus_dcs_profiles:
+  etcd:
+    packages:
+      - etcd-server
+      - etcd-client
+    binary: /usr/bin/etcd
+    config_template: dcs.conf.yml.tmpl.j2
+    service_template: dcs.service.j2
+  consul:
+    packages:
+      - consul
+    binary: /usr/bin/consul
+    config_template: dcs.conf.yml.tmpl.j2
+    service_template: dcs.service.j2
+
+walrus_dcs_profile: "{{ walrus_dcs_profiles[walrus_dcs_name] }}"

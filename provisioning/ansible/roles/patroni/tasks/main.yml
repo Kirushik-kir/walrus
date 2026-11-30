@@ -1,0 +1,94 @@
+#Ранние проверки профиля DCS: падать на сборке, а не на старте контейнера.
+#lookup(fileglob) выполняется на контроллере - шаблоны живут в роли, не на
+#цели, поэтому stat по role_path здесь не годится.
+- name: "patroni | профиль DCS объявлен и известен"
+  ansible.builtin.assert:
+    that:
+      - "walrus_dcs_name | default('etcd') in (walrus_dcs_profiles | default({'etcd': {}, 'consul': {}}) | list)"
+    fail_msg: >-
+      Неизвестный профиль DCS: {{ walrus_dcs_name | default('<не задан>') }}.
+      Известные профили: {{ (walrus_dcs_profiles | default({'etcd': {}, 'consul': {}}) | list) | join(', ') }}.
+      Профили объявляются в roles/dcs/defaults/main.yml.
+    quiet: true
+
+- name: "patroni | шаблон DCS-секции присутствует в роли"
+  ansible.builtin.assert:
+    that:
+      - (lookup('ansible.builtin.fileglob', role_path + '/templates/dcs/patroni-' + (walrus_dcs_name | default('etcd')) + '.yml.j2') | length) > 0
+    fail_msg: >-
+      Нет файла templates/dcs/patroni-{{ walrus_dcs_name | default('etcd') }}.yml.j2
+      в роли patroni: профиль DCS объявлен, а секция для patroni.yml не описана.
+    quiet: true
+
+- name: "patroni | установить python3-venv и pip"
+  ansible.builtin.apt:
+    name:
+      - python3-venv
+      - python3-pip
+    state: present
+    install_recommends: false
+
+- name: "patroni | создать virtualenv"
+  ansible.builtin.command:
+    cmd: /usr/bin/python3 -m venv "{{ walrus_patroni_venv }}"
+    creates: "{{ walrus_patroni_venv }}/bin/python3"
+
+- name: "patroni | обновить pip/setuptools/wheel в virtualenv"
+  ansible.builtin.command:
+    cmd: >-
+      {{ walrus_patroni_venv }}/bin/pip install
+      --no-cache-dir --upgrade pip setuptools wheel
+  changed_when: false
+
+- name: "patroni | установить Patroni и зависимости"
+  ansible.builtin.pip:
+    name: "{{ walrus_patroni_pip_packages }}"
+    virtualenv: "{{ walrus_patroni_venv }}"
+    virtualenv_command: /usr/bin/python3 -m venv
+    state: present
+
+- name: "patroni | каталоги конфигурации и логов"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ walrus_patroni_user }}"
+    group: "{{ walrus_patroni_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ walrus_patroni_config_dir }}", mode: "0750" }
+    - { path: "{{ walrus_patroni_log_dir }}", mode: "0755" }
+
+- name: "patroni | каталог для DCS-профилей в templates/"
+  ansible.builtin.file:
+    path: "{{ role_path }}/templates/dcs"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  changed_when: false
+
+- name: "patroni | шаблон patroni.yml (рендерится при старте контейнера)"
+  ansible.builtin.template:
+    src: patroni.yml.tmpl.j2
+    dest: "{{ walrus_patroni_config_dir }}/patroni.yml.tmpl"
+    owner: "{{ walrus_patroni_user }}"
+    group: "{{ walrus_patroni_group }}"
+    mode: "0640"
+  notify: restart patroni
+
+- name: "patroni | unit-файл (для запуска на реальном хосте)"
+  ansible.builtin.template:
+    src: patroni.service.j2
+    dest: /etc/systemd/system/patroni.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart patroni
+
+- name: "patroni | включить в автозапуск (только при наличии systemd)"
+  ansible.builtin.systemd:
+    name: patroni
+    enabled: true
+    daemon_reload: true
+  when: walrus_manage_services | bool

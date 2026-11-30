@@ -1,0 +1,15 @@
+#{{ ansible_managed }}
+#ДЕМОНСТРАЦИОННЫЙ профиль: consul.
+#
+#В текущей сборке НЕ используется (walrus_dcs_name: etcd) и НЕ тестировался.
+#Оставлен как доказательство, что DCS-абстракция закрывает второй бэкенд без
+#переписывания роли. Чтобы включить, нужно:
+#1) walrus_dcs_name: consul в group_vars/all.yml;
+#2) профиль consul (пакет, конфиг, юнит) в roles/dcs;
+#3) walrus_consul_host в group_vars - адрес HTTP API агента.
+#
+#Форма секции принципиально иная, чем у etcd3: не список hosts, а один
+#адрес агента. Именно поэтому etcd и consul не покрываются единым шаблоном.
+consul:
+  host: "{{ walrus_consul_host | default('dcs1:8500') }}"
+  register_service: false

@@ -1,0 +1,5 @@
+#{{ ansible_managed }}
+#параметры ядра для узла лаборатории Walrus
+{% for key, value in walrus_kernel_settings.items() %}
+{{ key }} = {{ value }}
+{% endfor %}

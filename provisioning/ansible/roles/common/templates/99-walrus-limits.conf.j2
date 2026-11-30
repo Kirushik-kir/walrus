@@ -1,0 +1,8 @@
+#{{ ansible_managed }}
+#лимиты для процессов PostgreSQL/Patroni/DCS (действует на реальном хосте)
+postgres  soft  nofile  65536
+postgres  hard  nofile  65536
+postgres  soft  nproc   8192
+postgres  hard  nproc   8192
+{{ walrus_dcs_user }}  soft  nofile  65536
+{{ walrus_dcs_user }}  hard  nofile  65536

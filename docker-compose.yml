@@ -1,3 +1,202 @@
-# TODO: сервисы Patroni/etcd/Postgres (Этап 1)
-version: "3.9"
-services: {}
+#=============================================================================
+#Walrus - лабораторный стенд Patroni-кластера.
+#
+#docker compose up -d --build
+#docker compose ps
+#docker exec -it walrus-pg1 patronictl -c /etc/patroni/patroni.yml list
+#
+#Раскладка:
+#dcs1..3    - DCS (кворум 2 из 3)
+#pg1..3     - PostgreSQL 16 + Patroni
+#haproxy    - 5000 (primary) / 5001 (replicas) / 7000 (stats)
+#
+#Порты на хосте: 5432/5433/5434 (pg1/pg2/pg3), 8008/8009/8010 (REST API),
+#2379/12379/22379 (клиентские порты etcd).
+#=============================================================================
+name: walrus
+
+networks:
+  walrus:
+    name: walrus-net
+    driver: bridge
+    #Подсеть намеренно НЕ фиксируется (ipam убран).
+    #Статические адреса стенду не нужны: сетевые сбои инжектятся по имени
+    #контейнера, а не по IP:
+    #    docker exec <c> tc qdisc add dev eth0 root netem delay 500ms
+    #    docker network disconnect walrus-net <c>
+    #Плюс жёсткий /24 конфликтует с VPN и соседними compose-проектами на хосте.
+    #Подсеть выдаёт Docker - этого достаточно, etcd и Patroni ходят по DNS-именам.
+
+volumes:
+  etcd1-data:
+  etcd2-data:
+  etcd3-data:
+  pg1-data:
+  pg2-data:
+  pg3-data:
+
+x-walrus-image: &walrus-image
+  image: walrus/patroni-lab:16
+  restart: unless-stopped
+  init: true
+  networks:
+    - walrus
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
+
+x-walrus-etcd: &walrus-etcd
+  <<: *walrus-image
+  command: ["dcs"]
+  healthcheck:
+    test: ["CMD", "/opt/walrus/docker/healthcheck.sh"]
+    interval: 5s
+    timeout: 3s
+    retries: 20
+    start_period: 20s
+
+x-walrus-patroni: &walrus-patroni
+  <<: *walrus-image
+  command: ["patroni"]
+  shm_size: "256mb"
+  depends_on:
+    dcs1:
+      condition: service_healthy
+    dcs2:
+      condition: service_healthy
+    dcs3:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "/opt/walrus/docker/healthcheck.sh"]
+    interval: 10s
+    timeout: 5s
+    retries: 30
+    start_period: 120s
+
+services:
+
+  #---------------------------------------------------------------------------
+  #DCS
+  #---------------------------------------------------------------------------
+  dcs1:
+    <<: *walrus-etcd
+    container_name: walrus-dcs1
+    hostname: dcs1
+    environment:
+      WALRUS_ROLE: dcs
+      WALRUS_DCS_NAME: dcs1
+      WALRUS_DCS_BIN: /usr/bin/etcd
+    ports:
+      - "2379:2379"
+      - "2380:2380"
+    volumes:
+      - etcd1-data:/var/lib/dcs
+
+  dcs2:
+    <<: *walrus-etcd
+    container_name: walrus-dcs2
+    hostname: dcs2
+    environment:
+      WALRUS_ROLE: dcs
+      WALRUS_DCS_NAME: dcs2
+      WALRUS_DCS_BIN: /usr/bin/etcd
+    ports:
+      - "12379:2379"
+      - "12380:2380"
+    volumes:
+      - etcd2-data:/var/lib/dcs
+
+  dcs3:
+    <<: *walrus-etcd
+    container_name: walrus-dcs3
+    hostname: dcs3
+    environment:
+      WALRUS_ROLE: dcs
+      WALRUS_DCS_NAME: dcs3
+      WALRUS_DCS_BIN: /usr/bin/etcd
+    ports:
+      - "22379:2379"
+      - "22380:2380"
+    volumes:
+      - etcd3-data:/var/lib/dcs
+
+  #---------------------------------------------------------------------------
+  #PostgreSQL + Patroni
+  #---------------------------------------------------------------------------
+  pg1:
+    <<: *walrus-patroni
+    #Единственная точка сборки общего образа: иначе Compose параллельно
+    #экспортирует один тег из всех сервисов и падает на "image already exists".
+    build:
+      context: ./provisioning
+      dockerfile: Dockerfile
+    container_name: walrus-pg1
+    hostname: pg1
+    environment:
+      WALRUS_ROLE: patroni
+      WALRUS_SCOPE: walrus
+      WALRUS_NODE_NAME: pg1
+      WALRUS_PG_CONNECT_ADDRESS: pg1:5432
+      WALRUS_REST_CONNECT_ADDRESS: pg1:8008
+      WALRUS_DCS_WAIT_HOSTS: dcs1 dcs2 dcs3
+    ports:
+      - "5432:5432"
+      - "8008:8008"
+    volumes:
+      - pg1-data:/var/lib/postgresql/16/data
+
+  pg2:
+    <<: *walrus-patroni
+    container_name: walrus-pg2
+    hostname: pg2
+    environment:
+      WALRUS_ROLE: patroni
+      WALRUS_SCOPE: walrus
+      WALRUS_NODE_NAME: pg2
+      WALRUS_PG_CONNECT_ADDRESS: pg2:5432
+      WALRUS_REST_CONNECT_ADDRESS: pg2:8008
+      WALRUS_DCS_WAIT_HOSTS: dcs1 dcs2 dcs3
+    ports:
+      - "5433:5432"
+      - "8009:8008"
+    volumes:
+      - pg2-data:/var/lib/postgresql/16/data
+
+  pg3:
+    <<: *walrus-patroni
+    container_name: walrus-pg3
+    hostname: pg3
+    environment:
+      WALRUS_ROLE: patroni
+      WALRUS_SCOPE: walrus
+      WALRUS_NODE_NAME: pg3
+      WALRUS_PG_CONNECT_ADDRESS: pg3:5432
+      WALRUS_REST_CONNECT_ADDRESS: pg3:8008
+      WALRUS_DCS_WAIT_HOSTS: dcs1 dcs2 dcs3
+    ports:
+      - "5434:5432"
+      - "8010:8008"
+    volumes:
+      - pg3-data:/var/lib/postgresql/16/data
+
+  #---------------------------------------------------------------------------
+  #HAProxy: 5000 -> текущий primary, 5001 -> реплики
+  #---------------------------------------------------------------------------
+  haproxy:
+    <<: *walrus-image
+    container_name: walrus-haproxy
+    hostname: haproxy
+    command: ["haproxy"]
+    environment:
+      WALRUS_ROLE: haproxy
+    ports:
+      - "5000:5000"
+      - "5001:5001"
+      - "7000:7000"
+    healthcheck:
+      test: ["CMD", "/opt/walrus/docker/healthcheck.sh"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s

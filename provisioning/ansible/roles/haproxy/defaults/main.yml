@@ -1,0 +1,3 @@
+walrus_haproxy_packages:
+  - haproxy
+walrus_haproxy_runtime_dir: /var/lib/haproxy

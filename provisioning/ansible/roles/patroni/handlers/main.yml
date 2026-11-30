@@ -1,0 +1,7 @@
+#в контейнере systemd нет: конфиг всё равно перерендеривается entrypoint'ом
+#при каждом старте контейнера, поэтому handler просто пропускается
+- name: restart patroni
+  ansible.builtin.service:
+    name: patroni
+    state: restarted
+  when: walrus_manage_services | bool

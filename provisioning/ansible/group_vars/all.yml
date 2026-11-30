@@ -1,0 +1,68 @@
+#общие переменные стенда. пароли - лабораторные: тренажёр должен быть
+#воспроизводим из коробки, без внешних секретов.
+#внимание: единственное значение, зависящее от выбранного DCS, - walrus_dcs_name.
+#от него выводится всё остальное (пакеты, бинарники, секция в patroni.yml),
+#поэтому при смене DCS правится ровно одна строка.
+
+#--- кластер ----------------------------------------------------------------
+walrus_scope: walrus
+walrus_namespace: /service/walrus
+
+#--- PostgreSQL -------------------------------------------------------------
+walrus_pg_major: 16
+walrus_pg_port: 5432
+walrus_pg_bin_dir: "/usr/lib/postgresql/{{ walrus_pg_major }}/bin"
+walrus_pg_data_dir: "/var/lib/postgresql/{{ walrus_pg_major }}/data"
+walrus_pg_log_dir: /var/log/postgresql
+
+#--- Patroni ----------------------------------------------------------------
+walrus_patroni_config_dir: /etc/patroni
+walrus_patroni_log_dir: /var/log/patroni
+walrus_patroni_venv: /opt/patroni
+walrus_patroni_log_level: INFO
+walrus_rest_port: 8008
+walrus_rest_listen: 0.0.0.0
+
+#--- DCS --------------------------------------------------------------------
+walrus_dcs_name: "etcd"
+walrus_dcs_hosts:
+  - dcs1
+  - dcs2
+  - dcs3
+walrus_dcs_client_port: 2379
+walrus_dcs_peer_port: 2380
+walrus_dcs_config_dir: /etc/dcs
+walrus_dcs_data_dir: /var/lib/dcs
+walrus_dcs_user: dcs
+walrus_dcs_group: dcs
+walrus_dcs_cluster_token: walrus-lab-token
+walrus_dcs_quota_backend_bytes: 8589934592
+walrus_dcs_log_level: info
+
+#--- HAProxy ----------------------------------------------------------------
+walrus_pg_nodes:
+  - pg1
+  - pg2
+  - pg3
+walrus_haproxy_config: /etc/haproxy/haproxy.cfg
+walrus_haproxy_primary_port: 5000
+walrus_haproxy_replica_port: 5001
+walrus_haproxy_stats_port: 7000
+
+#--- учётные записи лаборатории --------------------------------------------
+walrus_superuser_name: postgres
+walrus_superuser_password: "walrus"
+walrus_replication_user: replicator
+walrus_replication_password: "walrus"
+walrus_admin_user: walrus_admin
+walrus_admin_password: "walrus_admin"
+
+#--- поведение провижининга -------------------------------------------------
+#на реальном хосте (systemd) роли включают сервисы и правят sysctl;
+#в контейнере это запрещено - процессы в foreground поднимает entrypoint.
+ansible_managed: "Ansible managed"
+walrus_become: true
+walrus_manage_services: "{{ ansible_service_mgr | default('') == 'systemd' }}"
+walrus_configure_host: "{{ ansible_service_mgr | default('') == 'systemd' }}"
+
+walrus_apt_cache_valid_time: 0

@@ -1,0 +1,9 @@
+#PGDG-репозиторий: в Debian bookworm штатно только PostgreSQL 15, нужен 16
+walrus_pgdg_key_url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+walrus_pgdg_key_path: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+walrus_pgdg_repo_url: https://apt.postgresql.org/pub/repos/apt
+
+walrus_pg_packages:
+  - "postgresql-{{ walrus_pg_major }}"
+  - "postgresql-client-{{ walrus_pg_major }}"
+  - postgresql-common

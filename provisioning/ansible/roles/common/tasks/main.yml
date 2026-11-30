@@ -1,0 +1,53 @@
+- name: "common | проверить поддерживаемую платформу"
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family == 'Debian'
+    fail_msg: >-
+      Walrus provisioning поддерживает только Debian/Ubuntu,
+      обнаружено: {{ ansible_distribution }} {{ ansible_distribution_version }}
+    quiet: true
+
+- name: "common | обновить кэш apt"
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: "{{ walrus_apt_cache_valid_time }}"
+
+- name: "common | установить базовые утилиты"
+  ansible.builtin.apt:
+    name: "{{ walrus_common_packages }}"
+    state: present
+    install_recommends: false
+
+- name: "common | создать служебные каталоги"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop: "{{ walrus_common_directories }}"
+
+- name: "common | файл лимитов (действует на реальном хосте)"
+  ansible.builtin.template:
+    src: 99-walrus-limits.conf.j2
+    dest: /etc/security/limits.d/99-walrus-limits.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "common | параметры ядра (только вне контейнера)"
+  when: walrus_configure_host | bool
+  block:
+    - name: "common | положить sysctl-файл"
+      ansible.builtin.template:
+        src: 99-walrus-sysctl.conf.j2
+        dest: /etc/sysctl.d/99-walrus-sysctl.conf
+        owner: root
+        group: root
+        mode: "0644"
+      register: walrus_sysctl_file
+
+    - name: "common | применить sysctl"
+      ansible.builtin.command: sysctl --system
+      when: walrus_sysctl_file is changed
+      changed_when: true

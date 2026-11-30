@@ -1,0 +1,11 @@
+walrus_patroni_version: "3.3.2"
+walrus_psycopg2_version: "2.9.9"
+
+#patroni[etcd3] тянет python-etcd3 + grpcio: без него Patroni не умеет etcd v3
+walrus_patroni_pip_packages:
+  - "patroni[{{ walrus_dcs_name }}3]=={{ walrus_patroni_version }}"
+  - "psycopg2-binary=={{ walrus_psycopg2_version }}"
+
+walrus_patroni_user: postgres
+walrus_patroni_group: postgres
+walrus_patroni_bin: "{{ walrus_patroni_venv }}/bin/patroni"

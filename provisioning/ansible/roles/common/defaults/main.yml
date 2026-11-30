@@ -1,0 +1,32 @@
+#базовые утилиты: jq/curl нужны сценариям, tcpdump/net-tools - диагностике
+walrus_common_packages:
+  - ca-certificates
+  - curl
+  - gettext-base
+  - gnupg
+  - jq
+  - less
+  - locales
+  - logrotate
+  - net-tools
+  - procps
+  - psmisc
+  - python3-apt
+  - rsync
+  - sudo
+  - tcpdump
+  - vim-tiny
+  - iproute2
+
+walrus_common_directories:
+  - { path: /usr/local/bin, owner: root, group: root, mode: "0755" }
+
+#параметры ядра "как для PostgreSQL". применяются только на реальном хосте:
+#в контейнере /proc/sys частично read-only, поэтому walrus_configure_host=false
+walrus_kernel_settings:
+  vm.swappiness: 10
+  vm.dirty_ratio: 15
+  vm.dirty_background_ratio: 5
+  net.core.somaxconn: 4096
+  net.ipv4.tcp_keepalive_time: 60
+  net.ipv4.tcp_keepalive_intvl: 10
