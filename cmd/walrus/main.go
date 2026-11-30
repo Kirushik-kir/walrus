@@ -1,11 +1,16 @@
-// Walrus - тренажёр для PostgreSQL DBA.
-//
-// Тонкая точка входа: вся логика CLI живёт в cmd/walrus/internal/cli, чтобы
-// main нельзя было случайно заимпортить и чтобы пакет cli тестировался.
+// Command walrus - CLI-тренажёр сценариев отказа для PostgreSQL DBA.
 package main
 
-import "github.com/luthorwa/walrus/cmd/walrus/internal/cli"
+import (
+	"fmt"
+	"os"
+
+	"github.com/luthorwa/walrus/cmd/walrus/internal/cli"
+)
 
 func main() {
-	cli.Execute()
+	if err := cli.Execute(); err != nil {
+		fmt.Fprintf(os.Stderr, "walrus: %v\n", err)
+		os.Exit(1)
+	}
 }

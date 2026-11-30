@@ -1,0 +1,62 @@
+# Walrus :: сценарий replication-lag
+#
+# Инъекция: SIGSTOP процессу walreceiver на одной из реплик.
+# Симптом: соединение не рвётся (walsender продолжает видеть state=streaming),
+# но реплика перестаёт слать feedback - reply_time замирает, replay_lag растёт.
+# Лечение: SIGCONT тому же процессу.
+#
+# ПРАВИЛА ДЛЯ БУДУЩИХ СЦЕНАРИЕВ (копировать вместе с файлом):
+#
+# 1. application_name в SQL - всегда pgN (pg1/pg2/pg3), это имя члена кластера
+# Patroni. Docker-операции (exec, network) - всегда walrus-pgN, это имя
+# контейнера. Запрос "WHERE application_name = 'walrus-pg1'" вернёт 0 строк
+# и детектор будет вечно зелёным без единого сообщения об ошибке.
+#
+# 2. Маска процесса в pgrep/pkill -f ВСЕГДА в скобках: '[w]alreceiver'.
+# Без скобок шаблон совпадает с собственной командной строкой обёртки
+# ("sh -c pgrep -f walreceiver ..."), и pgrep находит сам себя.
+#
+# 3. resolve перечисляет все узлы явными именами контейнеров, а не ролью:
+# pkill исполняется внутри ОДНОГО контейнера и процессов соседей не видит.
+# Роль "replica" при повторном резолве может указать на другой узел.
+#
+# 4. detect.timeout ≤ 45s для сценариев с заморозкой walreceiver:
+# wal_sender_timeout=60s рвёт соединение, и симптом исчезает сам.
+
+id: replication-lag
+title: "Репликация зависла: walreceiver остановлен на реплике"
+
+inject:
+  - type: shell
+    target: replica
+    cmd: >-
+      pid=$(pgrep -u postgres -f '[w]alreceiver');
+      if [ -n "$pid" ]; then kill -STOP $pid && echo "stopped walreceiver: $pid";
+      else echo 'walreceiver not found'; fi
+
+detect:
+  - type: sql
+    target: primary
+    query: >-
+      SELECT count(*) FROM pg_stat_replication
+      WHERE state = 'streaming'
+        AND coalesce(reply_time, to_timestamp(0)) < now() - interval '15 seconds'
+    expect_not: "0"
+    poll_interval: 2s
+    timeout: 45s
+
+hints:
+  - "Симптом на стороне репликации. Сравни pg_stat_replication на primary (state, reply_time, replay_lag) с pg_stat_wal_receiver на репликах."
+  - "Соединение не разорвано: state остаётся 'streaming', а reply_time замирает. Значит поток не упал, а завис - смотри процессы на реплике: ps aux | grep walreceiver и колонку STAT."
+  - "Буква T в колонке STAT означает остановку сигналом SIGSTOP. Продолжи процесс: kill -CONT <pid> (или pkill -CONT -f '[w]alreceiver') внутри контейнера реплики."
+
+resolve:
+  - type: shell
+    target: walrus-pg1
+    cmd: pkill -CONT -u postgres -f '[w]alreceiver' || echo 'walreceiver not found'
+  - type: shell
+    target: walrus-pg2
+    cmd: pkill -CONT -u postgres -f '[w]alreceiver' || echo 'walreceiver not found'
+  - type: shell
+    target: walrus-pg3
+    cmd: pkill -CONT -u postgres -f '[w]alreceiver' || echo 'walreceiver not found'

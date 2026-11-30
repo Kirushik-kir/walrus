@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -20,537 +22,383 @@ import (
 	"github.com/luthorwa/walrus/internal/store"
 )
 
+// finishTimeout - бюджет на восстановление стенда, когда внешний ctx уже
+// отменён (Ctrl+C). Resolve-шаги идут последовательно по трём контейнерам
+// через docker exec: 10s на нагруженной машине может не хватить, и половина
+// стенда останется сломанной.
+const finishTimeout = 30 * time.Second
+
 const (
-	// finishTimeout ограничивает Finish, который вызывается ПОСЛЕ отмены ctx:
-	// resolve-шаги должны успеть отработать, но не подвесить CLI.
-	finishTimeout = 10 * time.Second
-
-	// recheckTimeout - "короткий разовый таймаут" для Recheck перед solved.
-	recheckTimeout = 5 * time.Second
-
-	// scenarioFileExt / scenarioFileAltExt - расширения, которые понимает
-	// scenario.LoadDir; поиск файла по id идёт по обоим.
-	scenarioFileExt    = ".yaml"
-	scenarioFileAltExt = ".yml"
+	cmdHint   = "hint"
+	cmdDone   = "done"
+	cmdGiveUp = "giveup"
+	cmdQuit   = "quit"
 )
 
-// -----------------------------------------------------------------------------
-// list
-// -----------------------------------------------------------------------------
+const (
+	listHeader   = "ID\tTITLE\tBEST"
+	bestTimeDash = "-"
+)
 
-func newListCmd(opts *options) *cobra.Command {
-	return &cobra.Command{
-		Use:   "list",
-		Short: "Показать сценарии и лучшие результаты",
-		Long: "Читает все сценарии из --scenarios-dir и показывает таблицу:\n" +
-			"ID, название, лучшее время прохождения.",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runList(cmd, opts)
+type rootOptions struct {
+	scenariosDir string
+	stateDB      string
+	nodeSpecs    []string
+	nodes        map[string]int
+	in           io.Reader
+	out          io.Writer
+	errOut       io.Writer
+}
+
+// Execute собирает root-команду и запускает её с обработкой SIGINT.
+func Execute() error {
+	opts := &rootOptions{in: os.Stdin, out: os.Stdout, errOut: os.Stderr}
+
+	root := &cobra.Command{
+		Use:          "walrus",
+		Short:        "Тренажёр сценариев отказа для PostgreSQL DBA",
+		SilenceUsage: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			nodes, err := parseNodeOverrides(opts.nodeSpecs)
+			if err != nil {
+				return err
+			}
+			opts.nodes = nodes
+			return nil
 		},
 	}
-}
+	root.SetIn(opts.in)
+	root.SetOut(opts.out)
+	root.SetErr(opts.errOut)
 
-func runList(cmd *cobra.Command, opts *options) error {
-	out := cmd.OutOrStdout()
+	pf := root.PersistentFlags()
+	pf.StringVar(&opts.scenariosDir, "scenarios-dir", "scenarios", "каталог со сценариями")
+	pf.StringVar(&opts.stateDB, "state-db", "", "путь к SQLite с состоянием (по умолчанию ~/.walrus/state.db)")
+	pf.StringArrayVar(&opts.nodeSpecs, "node", nil, "переопределение узла name=port (можно несколько раз)")
 
-	scenarios, err := scenario.LoadDir(opts.scenariosDir)
-	if err != nil {
-		return fmt.Errorf("загрузка сценариев из %s: %w", opts.scenariosDir, err)
-	}
-	if len(scenarios) == 0 {
-		fmt.Fprintf(out, "В каталоге %s сценариев не найдено.\n", opts.scenariosDir)
-		return nil
-	}
-
-	st, err := openStore(opts.stateDB)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-
-	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tНАЗВАНИЕ\tЛУЧШЕЕ ВРЕМЯ")
-	for _, sc := range scenarios {
-		best := "—"
-		bt, err := st.GetBestTime(sc.ID)
-		if err != nil {
-			return fmt.Errorf("лучшее время для %s: %w", sc.ID, err)
-		}
-		if bt != nil {
-			best = formatBestTime(bt)
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", sc.ID, sc.Title, best)
-	}
-	return tw.Flush()
-}
-
-// formatBestTime - чистая функция, покрыта юнит-тестом.
-func formatBestTime(bt *store.BestTime) string {
-	if bt == nil {
-		return "—"
-	}
-	s := formatSeconds(bt.BestSeconds)
-	if bt.HintsUsed > 0 {
-		s += fmt.Sprintf(" (%s)", pluralHints(bt.HintsUsed))
-	}
-	return s
-}
-
-// pluralHints - "1 подсказка / 2 подсказки / 5 подсказок".
-func pluralHints(n int) string {
-	switch {
-	case n%10 == 1 && n%100 != 11:
-		return fmt.Sprintf("%d подсказка", n)
-	case n%10 >= 2 && n%10 <= 4 && (n%100 < 12 || n%100 > 14):
-		return fmt.Sprintf("%d подсказки", n)
-	default:
-		return fmt.Sprintf("%d подсказок", n)
-	}
-}
-
-// formatSeconds - секунды в компактный вид: 45s, 2m30s, 1h02m.
-func formatSeconds(total int) string {
-	if total < 0 {
-		total = 0
-	}
-	h, rem := total/3600, total%3600
-	m, s := rem/60, rem%60
-
-	switch {
-	case h > 0:
-		return fmt.Sprintf("%dh%02dm", h, m)
-	case m > 0:
-		return fmt.Sprintf("%dm%02ds", m, s)
-	default:
-		return fmt.Sprintf("%ds", s)
-	}
-}
-
-// formatDuration - то же, но из time.Duration (для "начало N назад").
-func formatDuration(d time.Duration) string {
-	return formatSeconds(int(d.Round(time.Second).Seconds()))
-}
-
-// -----------------------------------------------------------------------------
-// run
-// -----------------------------------------------------------------------------
-
-func newRunCmd(opts *options) *cobra.Command {
-	return &cobra.Command{
-		Use:   "run <scenario-id>",
-		Short: "Запустить сценарий: сломать стенд и попытаться починить",
-		Long: "Внедряет сбой в лабораторный стенд, ждёт появления симптома,\n" +
-			"затем даёт подсказки и принимает решение о завершении сессии.",
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runScenario(cmd, opts, args[0])
-		},
-	}
-}
-
-func runScenario(cmd *cobra.Command, opts *options, scenarioID string) error {
-	out := cmd.OutOrStdout()
-	p := newPrompter(cmd.InOrStdin(), out)
-
-	// 1. Сценарий грузим ПЕРВЫМ: неверный id должен падать до того, как мы
-	//    тронем существующую сессию и подключимся к Docker.
-	path, err := findScenarioFile(opts.scenariosDir, scenarioID)
-	if err != nil {
-		return err
-	}
-	sc, err := scenario.Load(path)
-	if err != nil {
-		return fmt.Errorf("загрузка сценария %s: %w", path, err)
-	}
-
-	// 2. Состояние.
-	st, err := openStore(opts.stateDB)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-
-	if err := handleActiveSession(p, st, out); err != nil {
-		return err
-	}
-
-	// 3. Docker.
-	client, err := docker.NewClient()
-	if err != nil {
-		return fmt.Errorf("подключение к Docker (стенд поднят?): %w", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	if err := client.Ping(cmd.Context()); err != nil {
-		return fmt.Errorf("Docker не отвечает (запустите `walrus reset`): %w", err)
-	}
-
-	topo := NewTopology(opts.nodes)
-	eng := engine.New(
-		&stepExecutor{client: client, topo: topo},
-		&detectChecker{client: client, topo: topo},
-		&topologyResolver{client: client, topo: topo},
-		st, sc,
-		engine.WithLogger(debugLogger{w: out, enabled: opts.verbose}),
+	root.AddCommand(
+		newListCommand(opts),
+		newRunCommand(opts),
+		newResetCommand(opts),
 	)
 
-	// 4. Прогон. SIGINT отменяет ctx, движок возвращает ctx.Err() быстро
-	//    и НЕ закрывает сессию - решение остаётся за CLI.
-	ctx, stop := signalContext(cmd.Context())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Fprintf(out, "\nСценарий: %s — %s\n", sc.ID, sc.Title)
-	fmt.Fprintln(out, "Внедряю сбой и жду появления симптома...")
-
-	if err := eng.Run(ctx); err != nil {
-		if isContextErr(err) {
-			return abortAfterInterrupt(p, eng, out)
-		}
-		return fmt.Errorf("внедрение сбоя: %w", err)
-	}
-
-	fmt.Fprintf(out, "\n⚠ Обнаружена проблема: %s\n", sc.Title)
-
-	// 5. Цикл решения.
-	return solverLoop(ctx, p, eng, st, sc, out)
+	return root.ExecuteContext(ctx)
 }
 
-// handleActiveSession отрабатывает сценарий "прошлый запуск прерван".
-//
-// Полноценного continue нет и не будет: движок хранит hintsRevealed и прочее
-// только в памяти, а в store такого состояния нет (см. NOTES). Поэтому
-// единственный осмысленный выбор - закрыть старую запись и начать заново.
-func handleActiveSession(p *prompter, st *store.Store, out io.Writer) error {
-	active, err := st.GetActiveSession()
-	if err != nil {
-		return fmt.Errorf("поиск активной сессии: %w", err)
-	}
-	if active == nil {
-		return nil
-	}
-
-	fmt.Fprintf(out, "\nНайдена незавершённая сессия: сценарий %q, начата %s (%s назад).\n",
-		active.ScenarioID,
-		active.StartedAt.Format(time.RFC3339),
-		formatDuration(time.Since(active.StartedAt)),
-	)
-	if active.ScenarioID != "" {
-		fmt.Fprintf(out, "Она относится к сценарию %q; текущий запуск - другой прогон.\n", active.ScenarioID)
-	}
-	fmt.Fprintln(out, "Продолжить её нельзя: состояние движка (подсказки, счётчики) живёт в памяти процесса,")
-	fmt.Fprintln(out, "в базе его нет. Остаётся закрыть старую запись как reset и начать заново.")
-
-	ok, err := p.Confirm("Закрыть незавершённую сессию (reset) и продолжить?", true)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("%w: сначала закройте её через `walrus reset`", ErrActiveSession)
-	}
-
-	if err := st.FinishSession(active.ID, store.StatusReset, 0); err != nil {
-		return fmt.Errorf("закрытие сессии %d: %w", active.ID, err)
-	}
-	fmt.Fprintln(out, "Старая сессия закрыта (reset).")
-	return nil
-}
-
-// abortAfterInterrupt - ветка "ctx умер до того, как пользователь выбрал исход".
-//
-// Сессию в in_progress без согласия пользователя не закрываем: движок именно
-// так и задуман, а решение - прерогатива CLI (Этап 6). Но стенд, скорее всего,
-// остался сломанным, поэтому предлагаем восстановить его СЕЙЧАС, использовав
-// для Finish свежий контекст: с отменённым ctx resolve-шаги упадут мгновенно.
-func abortAfterInterrupt(p *prompter, eng *engine.Engine, out io.Writer) error {
-	fmt.Fprintln(out, "\nПрогон прерван (Ctrl+C). Сессия останется незавершённой, стенд - сломанным.")
-	fmt.Fprintln(out, "При следующем `walrus run` незавершённая сессия будет предложена к reset.")
-
-	ok, err := p.Confirm("Восстановить стенд сейчас и закрыть сессию как «сдался»?", false)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		fmt.Fprintln(out, "Стенд не тронут. Отдельно: `walrus reset` пересоздаст его с нуля.")
-		return nil
-	}
-
-	if _, err := finishEngine(eng, context.Background(), store.StatusGaveUp); err != nil {
-		return fmt.Errorf("восстановление стенда: %w", err)
-	}
-	fmt.Fprintln(out, "Решения выполнены, сессия закрыта (gave_up).")
-	return nil
-}
-
-// finishEngine вызывает Finish так, чтобы он отработал даже при мёртвом ctx.
-// Живой ctx дополнительно ограничивается finishTimeout - resolve-шаги не
-// должны подвешивать CLI.
-func finishEngine(eng *engine.Engine, ctx context.Context, outcome string) (bool, error) {
-	if ctx == nil || ctx.Err() != nil {
-		ctx = context.Background()
-	}
-	c, cancel := context.WithTimeout(ctx, finishTimeout)
-	defer cancel()
-	return eng.Finish(c, outcome)
-}
-
-// solverLoop - интерактивный цикл hint / done / giveup.
-func solverLoop(
-	ctx context.Context,
-	p *prompter,
-	eng *engine.Engine,
-	st *store.Store,
-	sc *scenario.Scenario,
-	out io.Writer,
-) error {
-	lines := p.Lines()
-
-	for {
-		fmt.Fprint(out, "\n[hint] подсказка   [done] я починил   [giveup] сдаюсь\n> ")
-
-		select {
-		case <-ctx.Done():
-			return abortAfterInterrupt(p, eng, out)
-
-		case ln, ok := <-lines:
-			if !ok || errors.Is(ln.err, io.EOF) {
-				// Ctrl+D или закрытый stdin: считаем это отказом от продолжения.
-				fmt.Fprintln(out)
-				return abortAfterInterrupt(p, eng, out)
+// newListCommand печатает таблицу сценариев и лучших времён.
+func newListCommand(opts *rootOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "Список сценариев и лучших времён",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			scs, err := scenario.LoadDir(opts.scenariosDir)
+			if err != nil {
+				return err
 			}
-			if ln.err != nil {
-				return fmt.Errorf("чтение ввода: %w", ln.err)
+			st, err := store.Open(opts.stateDB)
+			if err != nil {
+				return err
 			}
+			defer st.Close()
 
-			action, known := parseSolverCommand(ln.text)
-			if !known {
-				if ln.text == "" {
-					continue // просто Enter
-				}
-				fmt.Fprintf(out, "Не понял %q. Доступно: hint, done, giveup.\n", ln.text)
-				continue
-			}
-
-			switch action {
-			case actionHint:
-				hint, has := eng.NextHint()
-				if !has {
-					fmt.Fprintln(out, "Подсказок больше нет.")
-					continue
-				}
-				fmt.Fprintf(out, "Подсказка %d: %s\n", eng.HintsUsed(), hint)
-
-			case actionDone:
-				finished, err := trySolve(ctx, p, eng, st, sc, out)
-				if err != nil {
-					if isContextErr(err) {
-						return abortAfterInterrupt(p, eng, out)
-					}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, listHeader)
+			for _, sc := range scs {
+				best := bestTimeDash
+				bt, err := st.GetBestTime(sc.ID)
+				switch {
+				case err == nil && bt != nil:
+					best = fmt.Sprintf("%s (%d подсказок)", formatSeconds(bt.BestSeconds), bt.HintsUsed)
+				case err != nil:
 					return err
 				}
-				if finished {
-					return nil
-				}
-				// Пользователь передумал - возвращаемся в цикл.
-
-			case actionGiveUp:
-				if _, err := finishEngine(eng, ctx, store.StatusGaveUp); err != nil {
-					if isContextErr(err) {
-						return abortAfterInterrupt(p, eng, out)
-					}
-					return fmt.Errorf("завершение сессии: %w", err)
-				}
-				fmt.Fprintln(out, "Решения выполнены, стенд восстановлен. Сессия закрыта (gave_up).")
-				return nil
+				fmt.Fprintf(tw, "%s\t%s\t%s\n", sc.ID, sc.Title, best)
 			}
-		}
-	}
-}
-
-// trySolve - обработка "done": Recheck, подтверждение при всё ещё живом
-// симптоме, затем Finish(solved). Возвращает finished=false, если
-// пользователь отказался засчитывать результат.
-func trySolve(
-	ctx context.Context,
-	p *prompter,
-	eng *engine.Engine,
-	st *store.Store,
-	sc *scenario.Scenario,
-	out io.Writer,
-) (bool, error) {
-	fmt.Fprintln(out, "Проверяю, воспроизводится ли ещё проблема...")
-
-	stillBroken, err := eng.Recheck(ctx, recheckTimeout)
-	if err != nil {
-		return false, err
-	}
-
-	if stillBroken {
-		fmt.Fprintln(out, "⚠ Проблема всё ещё воспроизводится: детектор сценария по-прежнему срабатывает.")
-		ok, err := p.Confirm("Всё равно засчитать как решённое?", false)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			fmt.Fprintln(out, "Возвращаюсь в режим диагностики.")
-			return false, nil
-		}
-	}
-
-	improved, err := finishEngine(eng, ctx, store.StatusSolved)
-	if err != nil {
-		return false, fmt.Errorf("завершение сессии: %w", err)
-	}
-	reportSolved(out, st, sc, improved)
-	return true, nil
-}
-
-// reportSolved печатает итог solved: рекорд или текущее лучшее время.
-func reportSolved(out io.Writer, st *store.Store, sc *scenario.Scenario, improved bool) {
-	if improved {
-		fmt.Fprintf(out, "\n✔ Сценарий %q пройден — новый рекорд!\n", sc.ID)
-		return
-	}
-
-	bt, err := st.GetBestTime(sc.ID)
-	if err != nil || bt == nil {
-		fmt.Fprintf(out, "\n✔ Сценарий %q пройден.\n", sc.ID)
-		return
-	}
-	fmt.Fprintf(out, "\n✔ Сценарий %q пройден. Нового рекорда нет, лучшее время: %s.\n",
-		sc.ID, formatBestTime(bt))
-}
-
-// -----------------------------------------------------------------------------
-// reset
-// -----------------------------------------------------------------------------
-
-func newResetCmd(opts *options) *cobra.Command {
-	return &cobra.Command{
-		Use:   "reset",
-		Short: "Пересоздать стенд с нуля (docker compose down -v && up -d)",
-		Long: "Административная операция над лабораторией: удаляет тома с данными,\n" +
-			"пересоздаёт кластер. Незавершённая сессия в базе закрывается как reset.",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runReset(cmd, opts)
+			return tw.Flush()
 		},
 	}
 }
 
-func runReset(cmd *cobra.Command, opts *options) error {
-	out := cmd.OutOrStdout()
-	ctx := cmd.Context()
-
-	fmt.Fprintln(out, "Останавливаю стенд и удаляю данные (docker compose down -v)...")
-	if err := opts.compose(ctx, out, "down", "-v"); err != nil {
-		return err
+// newRunCommand запускает один сценарий.
+func newRunCommand(opts *rootOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "run <scenario-id>",
+		Short: "Запустить сценарий",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runScenario(cmd.Context(), opts, cmd.OutOrStdout(), args[0])
+		},
 	}
+}
 
-	fmt.Fprintln(out, "Поднимаю стенд заново (docker compose up -d)...")
-	if err := opts.compose(ctx, out, "up", "-d"); err != nil {
-		return err
-	}
-
-	st, err := openStore(opts.stateDB)
+func runScenario(ctx context.Context, opts *rootOptions, out io.Writer, id string) error {
+	sc, err := loadScenario(opts.scenariosDir, id)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = st.Close() }()
+
+	st, err := store.Open(opts.stateDB)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	prompt := NewPrompter(opts.in, out)
 
 	active, err := st.GetActiveSession()
 	if err != nil {
-		return fmt.Errorf("поиск активной сессии: %w", err)
+		return err
 	}
-	if active == nil {
-		fmt.Fprintln(out, "Стенд пересоздан. Незавершённых сессий нет.")
+	if active != nil {
+		if err := handleActiveSession(st, prompt, out, active); err != nil {
+			return err
+		}
+	}
+
+	client, err := docker.NewClient()
+	if err != nil {
+		return fmt.Errorf("docker: %w", err)
+	}
+	defer client.Close()
+
+	adapter := newDockerAdapter(client, opts.nodes, debugLogger{w: opts.errOut})
+	eng := engine.New(adapter, adapter, adapter, st, sc, engine.WithLogger(debugLogger{w: opts.errOut}))
+
+	if err := eng.Run(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return handleInterrupted(eng, prompt, out)
+		}
+		return err
+	}
+
+	fmt.Fprintf(out, "\n[%s] обнаружена проблема: %s\n", sc.ID, sc.Title)
+	fmt.Fprintln(out, "Разберитесь со стендом. Команды: hint | done | giveup")
+	return solveLoop(ctx, eng, sc, st, prompt, out)
+}
+
+// solveLoop - интерактивный цикл решения после обнаружения симптома.
+func solveLoop(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
+	st *store.Store, p *Prompter, out io.Writer) error {
+
+	for {
+		if ctx.Err() != nil {
+			return handleInterrupted(eng, p, out)
+		}
+
+		line, err := p.Ask("> ")
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return handleInterrupted(eng, p, out)
+			}
+			return err
+		}
+
+		switch strings.ToLower(line) {
+		case "":
+			continue
+
+		case cmdHint:
+			hint, ok := eng.NextHint()
+			if !ok {
+				fmt.Fprintln(out, "подсказок больше нет")
+				continue
+			}
+			fmt.Fprintf(out, "[%d] %s\n", eng.HintsUsed(), hint)
+
+		case cmdDone:
+			timeout := recheckTimeout(sc)
+			fmt.Fprintf(out, "Проверяю симптом (до %s)...\n", timeout)
+			stillBroken, err := eng.Recheck(ctx, timeout)
+			if err != nil {
+				return err
+			}
+			if stillBroken {
+				fmt.Fprintln(out, "Внимание: симптом всё ещё воспроизводится.")
+				force, err := p.AskYesNo("Всё равно засчитать как решённое?", false)
+				if err != nil {
+					return err
+				}
+				if !force {
+					continue
+				}
+			}
+			return finishSolved(ctx, eng, sc, st, out)
+
+		case cmdGiveUp:
+			fctx, cancel := finishContext(ctx)
+			defer cancel()
+			if _, err := eng.Finish(fctx, store.StatusGaveUp); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "Решения показаны, стенд восстановлен.")
+			return nil
+
+		case cmdQuit:
+			return handleInterrupted(eng, p, out)
+
+		default:
+			fmt.Fprintln(out, "Неизвестная команда. Доступно: hint | done | giveup")
+		}
+	}
+}
+
+func finishSolved(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
+	st *store.Store, out io.Writer) error {
+
+	fctx, cancel := finishContext(ctx)
+	defer cancel()
+
+	improved, err := eng.Finish(fctx, store.StatusSolved)
+	if err != nil {
+		return err
+	}
+	if improved {
+		fmt.Fprintln(out, "Решено. Новый рекорд!")
 		return nil
 	}
-
-	// Resolve-шаги сценария здесь не выполняем: мы не знаем, какой сценарий
-	// был активен, а стенд уже пересоздан с нуля - восстанавливать нечего.
-	if err := st.FinishSession(active.ID, store.StatusReset, 0); err != nil {
-		return fmt.Errorf("закрытие сессии %d: %w", active.ID, err)
+	if bt, err := st.GetBestTime(sc.ID); err == nil && bt != nil {
+		fmt.Fprintf(out, "Решено. Лучшее время: %s\n", formatSeconds(bt.BestSeconds))
+		return nil
 	}
-	fmt.Fprintf(out, "Стенд пересоздан. Сессия %q закрыта как reset.\n", active.ScenarioID)
+	fmt.Fprintln(out, "Решено.")
 	return nil
 }
 
-// compose запускает docker compose в каталоге проекта. Сознательно через
-// os/exec, а не через Docker SDK: это административная операция уровня
-// "починить лабораторию", а не сценарное действие.
-func (o *options) compose(ctx context.Context, out io.Writer, args ...string) error {
+// finishContext готовит контекст для cleanup-операций. Если внешний ctx уже
+// отменён, даём свежий с коротким таймаутом: иначе resolve-шаги при giveup
+// упадут мгновенно и стенд останется сломанным.
+func finishContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil || parent.Err() != nil {
+		return context.WithTimeout(context.Background(), finishTimeout)
+	}
+	return context.WithTimeout(parent, finishTimeout)
+}
+
+// handleInterrupted вызывается при Ctrl+C. Сессию без согласия пользователя
+// не закрываем - это решение CLI, движок задуман именно так.
+func handleInterrupted(eng *engine.Engine, p *Prompter, out io.Writer) error {
+	fmt.Fprintln(out, "\nПрервано. Сессия остаётся незакрытой (in_progress).")
+	restore, err := p.AskYesNo("Восстановить стенд сейчас (resolve-шаги)?", true)
+	if err != nil {
+		return err
+	}
+	if !restore {
+		fmt.Fprintln(out, "Стенд не восстановлен. Разберитесь перед следующим запуском.")
+		return nil
+	}
+	fctx, cancel := finishContext(nil)
+	defer cancel()
+	if _, err := eng.Finish(fctx, store.StatusGaveUp); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "Стенд восстановлен, сессия закрыта как gave_up.")
+	return nil
+}
+
+// handleActiveSession разбирается с незакрытой сессией при старте run.
+func handleActiveSession(st *store.Store, p *Prompter,
+	out io.Writer, active *store.Session) error {
+
+	fmt.Fprintf(out, "Найдена незакрытая сессия: сценарий %q, начата %s, подсказок %d.\n",
+		active.ScenarioID, active.StartedAt.Format(time.RFC3339), active.HintsUsed)
+	fmt.Fprintln(out, "Продолжить её нельзя: состояние прогона (сколько подсказок показано,")
+	fmt.Fprintln(out, "время старта) живёт в памяти engine и в базе не сохраняется.")
+
+	reset, err := p.AskYesNo("Закрыть её как reset и начать заново?", true)
+	if err != nil {
+		return err
+	}
+	if !reset {
+		return contextf(ErrAborted, "сессия %d остаётся незакрытой", active.ID)
+	}
+	return st.FinishSession(active.ID, store.StatusReset, active.HintsUsed)
+}
+
+// newResetCommand пересоздаёт стенд и закрывает активную сессию.
+func newResetCommand(opts *rootOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "reset",
+		Short: "Пересоздать стенд и закрыть активную сессию",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			out := cmd.OutOrStdout()
+
+			if err := runCompose(cmd.Context(), out, "down", "-v"); err != nil {
+				return err
+			}
+			if err := runCompose(cmd.Context(), out, "up", "-d"); err != nil {
+				return err
+			}
+
+			st, err := store.Open(opts.stateDB)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			active, err := st.GetActiveSession()
+			if err != nil {
+				return err
+			}
+			if active == nil {
+				fmt.Fprintln(out, "Активной сессии нет.")
+				return nil
+			}
+			if err := st.FinishSession(active.ID, store.StatusReset, active.HintsUsed); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Сессия %q закрыта как reset.\n", active.ScenarioID)
+			return nil
+		},
+	}
+}
+
+// runCompose - административная операция через os/exec, не через Docker SDK.
+func runCompose(ctx context.Context, out io.Writer, args ...string) error {
 	full := append([]string{"compose"}, args...)
 	cmd := exec.CommandContext(ctx, "docker", full...)
-	cmd.Dir = o.projectDir
 	cmd.Stdout = out
 	cmd.Stderr = out
-
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%w: docker %s: %w", ErrComposeFailed, strings.Join(full, " "), err)
+		return fmt.Errorf("docker compose %s: %w", strings.Join(args, " "), err)
 	}
 	return nil
 }
 
-// -----------------------------------------------------------------------------
-// вспомогательное
-// -----------------------------------------------------------------------------
-
-// openStore - единственное место, где открывается SQLite.
-func openStore(dbPath string) (*store.Store, error) {
-	st, err := store.Open(dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("открытие БД состояния: %w", err)
-	}
-	return st, nil
-}
-
-// findScenarioFile ищет <dir>/<id>.yaml, затем <dir>/<id>.yml, а также
-// принимает id с уже указанным расширением. Покрыто юнит-тестом.
-func findScenarioFile(dir, id string) (string, error) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return "", fmt.Errorf("%w: пустой id сценария", ErrScenarioNotFound)
-	}
-
-	if strings.HasSuffix(id, scenarioFileExt) || strings.HasSuffix(id, scenarioFileAltExt) {
-		path := filepath.Join(dir, id)
-		if fileExists(path) {
-			return path, nil
-		}
-		return "", fmt.Errorf("%w: %s", ErrScenarioNotFound, path)
-	}
-
-	for _, ext := range []string{scenarioFileExt, scenarioFileAltExt} {
+// loadScenario ищет <id>.yaml, затем <id>.yml.
+func loadScenario(dir, id string) (*scenario.Scenario, error) {
+	for _, ext := range []string{".yaml", ".yml"} {
 		path := filepath.Join(dir, id+ext)
-		if fileExists(path) {
-			return path, nil
+		sc, err := scenario.Load(path)
+		if err == nil {
+			return sc, nil
 		}
+		if errors.Is(err, scenario.ErrFileNotFound) {
+			continue
+		}
+		return nil, err
 	}
-	return "", fmt.Errorf("%w: %s в каталоге %s (посмотрите `walrus list`)",
-		ErrScenarioNotFound, id, dir)
+	return nil, contextf(ErrScenarioNotFound, "сценарий %q не найден в %s", id, dir)
 }
 
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
-}
-
-// parseSolverCommand - чистая функция, покрыта юнит-тестом.
-func parseSolverCommand(s string) (solverAction, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "hint", "h", "подсказка", "подсказку", "?":
-		return actionHint, true
-	case "done", "d", "готово", "починил", "решил":
-		return actionDone, true
-	case "giveup", "give-up", "g", "сдаюсь", "quit", "exit", "q":
-		return actionGiveUp, true
-	default:
-		return 0, false
+// formatSeconds печатает длительность в человекочитаемом виде.
+func formatSeconds(sec int) string {
+	if sec <= 0 {
+		return "0s"
 	}
+	return (time.Duration(sec) * time.Second).String()
 }
 
-// isContextErr отвечает на вопрос "прогон прервали, а не сломались?".
-func isContextErr(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+// debugLogger - engine.Logger поверх stderr.
+type debugLogger struct{ w io.Writer }
+
+func (l debugLogger) Debugf(format string, args ...any) {
+	if l.w == nil {
+		return
+	}
+	fmt.Fprintf(l.w, "debug: "+format+"\n", args...)
 }

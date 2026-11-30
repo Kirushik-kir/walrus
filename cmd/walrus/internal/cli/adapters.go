@@ -4,178 +4,148 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 
 	"github.com/luthorwa/walrus/internal/docker"
+	"github.com/luthorwa/walrus/internal/engine"
 	"github.com/luthorwa/walrus/internal/scenario"
 )
 
-// inRecoveryQuery - единственный запрос, которым определяется роль узла.
-const inRecoveryQuery = "SELECT pg_is_in_recovery()"
+// Типы шагов и детекторов заданы локальными константами, чтобы CLI не зависел
+// от наличия одноимённых констант в пакете scenario.
+const (
+	stepTypeShell = "shell"
+	stepTypeSQL   = "sql"
+	detectTypeSQL = "sql"
+)
 
-// debugLogger реализует engine.Logger.
-type debugLogger struct {
-	w       io.Writer
-	enabled bool
-}
-
-func (l debugLogger) Debugf(format string, args ...any) {
-	if !l.enabled || l.w == nil {
-		return
-	}
-	fmt.Fprintf(l.w, "[debug] "+format+"\n", args...)
-}
-
-// stepExecutor реализует engine.Executor поверх internal/docker.Client.
-// Отдельного "shell-раннера" через os/exec нет: шаги должны исполняться
-// внутри контейнеров, а не на хосте.
-type stepExecutor struct {
+// dockerAdapter реализует три интерфейса engine поверх internal/docker:
+// они делят одну зависимость (docker.Client) и одну карту узлов.
+type dockerAdapter struct {
 	client *docker.Client
-	topo   Topology
+	nodes  map[string]int
+	log    engine.Logger
 }
 
-func (e *stepExecutor) RunStep(ctx context.Context, step scenario.Step) error {
+var (
+	_ engine.Executor         = (*dockerAdapter)(nil)
+	_ engine.Checker          = (*dockerAdapter)(nil)
+	_ engine.TopologyResolver = (*dockerAdapter)(nil)
+)
+
+func newDockerAdapter(c *docker.Client, nodes map[string]int, log engine.Logger) *dockerAdapter {
+	return &dockerAdapter{client: c, nodes: nodes, log: log}
+}
+
+// RunStep выполняет шаг сценария. Target уже резолвлен движком в имя контейнера.
+func (a *dockerAdapter) RunStep(ctx context.Context, step scenario.Step) error {
 	switch step.Type {
 	case stepTypeShell:
-		return e.runShell(ctx, step)
+		_, stderr, code, err := a.client.Exec(ctx, step.Target, []string{"sh", "-c", step.Cmd})
+		if err != nil {
+			return fmt.Errorf("шаг shell на %s: %w", step.Target, err)
+		}
+		if code != 0 {
+			return fmt.Errorf("шаг shell на %s завершился с кодом %d: %s",
+				step.Target, code, strings.TrimSpace(stderr))
+		}
+		return nil
+
 	case stepTypeSQL:
-		return e.runSQL(ctx, step)
-	default:
-		return fmt.Errorf("%w: шаг типа %q", ErrUnsupportedType, step.Type)
-	}
-}
-
-func (e *stepExecutor) runShell(ctx context.Context, step scenario.Step) error {
-	_, stderr, code, err := e.client.Exec(ctx, step.Target, []string{"sh", "-c", step.Cmd})
-	if err != nil {
-		return fmt.Errorf("%w: shell на %s: %w", ErrStepFailed, step.Target, err)
-	}
-	if code != 0 {
-		msg := firstLine(strings.TrimSpace(stderr))
-		if msg == "" {
-			return fmt.Errorf("%w: shell на %s завершился с кодом %d",
-				ErrStepFailed, step.Target, code)
+		dsn, err := dsnFor(a.nodes, step.Target)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("%w: shell на %s завершился с кодом %d: %s",
-			ErrStepFailed, step.Target, code, msg)
-	}
-	return nil
-}
-
-func (e *stepExecutor) runSQL(ctx context.Context, step scenario.Step) error {
-	dsn, err := e.topo.DSN(step.Target)
-	if err != nil {
-		return err
-	}
-	if _, err := e.client.QueryValue(ctx, dsn, step.Query); err != nil {
-		// SQL-шаг - побочный эффект (pg_terminate_backend, ALTER SYSTEM ...).
-		// "Нет строк" для такого шага не ошибка; настоящую ошибку пробрасываем.
-		if errors.Is(err, docker.ErrNoRows) {
-			return nil
+		// Шаг-sql - побочный эффект (ALTER SYSTEM, terminate_backend).
+		// Пустой результат здесь не ошибка: QueryValue вернёт docker.ErrNoRows.
+		if _, err := a.client.QueryValue(ctx, dsn, step.Query); err != nil &&
+			!errors.Is(err, docker.ErrNoRows) {
+			return fmt.Errorf("шаг sql на %s: %w", step.Target, err)
 		}
-		return fmt.Errorf("%w: sql на %s: %w", ErrStepFailed, step.Target, err)
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%w: неизвестный тип шага %q", ErrInvalidScenario, step.Type)
 }
 
-// detectChecker реализует engine.Checker. Engine передаёт Detect уже с
-// резолвленным Target (реальное имя контейнера), поэтому топологию здесь
-// спрашивать не нужно - только DSN.
-type detectChecker struct {
-	client *docker.Client
-	topo   Topology
-}
-
-func (c *detectChecker) Check(ctx context.Context, d scenario.Detect) (string, error) {
-	if d.Type != stepTypeSQL {
-		return "", fmt.Errorf("%w: детект типа %q", ErrUnsupportedType, d.Type)
-	}
-
-	dsn, err := c.topo.DSN(d.Target)
-	if err != nil {
-		return "", err
-	}
-
-	v, err := c.client.QueryValue(ctx, dsn, d.Query)
-	if err != nil {
-		// В отличие от RunStep, здесь отсутствие строки - не "побочный эффект",
-		// а неопределённость: сравнить нечего. Возвращаем ошибку, engine
-		// залогирует её и продолжит поллинг.
-		return "", fmt.Errorf("детект на %s: %w", d.Target, err)
-	}
-	return fmt.Sprintf("%v", v), nil
-}
-
-// topologyResolver реализует engine.TopologyResolver.
-//
-// Вызывается движком ПЕРЕД КАЖДЫМ Check: "primary" - это роль, а не адрес,
-// после failover за ней другой контейнер. Кеширование имени здесь дало бы
-// детектор, смотрящий на бывшую реплику.
-type topologyResolver struct {
-	client *docker.Client
-	topo   Topology
-}
-
-func (r *topologyResolver) Resolve(ctx context.Context, target string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		// Отменённый контекст не должен превращаться в "primary не найден":
-		// вызывающий код (движок) различит эти случаи.
-		return "", err
-	}
-
-	switch target {
-	case targetPrimary, targetReplica:
-		node, err := PickRoleNode(r.probe(ctx), target)
+// Check возвращает фактическое значение детектора строкой.
+func (a *dockerAdapter) Check(ctx context.Context, d scenario.Detect) (string, error) {
+	switch d.Type {
+	case detectTypeSQL:
+		dsn, err := dsnFor(a.nodes, d.Target)
 		if err != nil {
 			return "", err
 		}
-		return node.Container, nil
-	case "":
-		return "", fmt.Errorf("%w: пустой target", ErrUnknownNode)
-	default:
-		// Явно заданное имя контейнера: роль резолвить не нужно, но проверить,
-		// что такой узел вообще есть в стенде, полезно - иначе шаг упадёт
-		// глубоко внутри Docker SDK с невнятным 404.
-		if !r.topo.Has(target) {
-			return "", fmt.Errorf("%w: %q (известны: %s)",
-				ErrUnknownNode, target, r.topo.knownNodes())
+		val, err := a.client.QueryValue(ctx, dsn, d.Query)
+		if err != nil {
+			// Здесь ErrNoRows - ошибка: сравнивать не с чем.
+			return "", fmt.Errorf("детектор sql на %s: %w", d.Target, err)
+		}
+		return fmt.Sprintf("%v", val), nil
+	}
+	return "", fmt.Errorf("%w: неизвестный тип детектора %q", ErrInvalidScenario, d.Type)
+}
+
+// Resolve переводит роль в имя контейнера на текущий момент.
+func (a *dockerAdapter) Resolve(ctx context.Context, target string) (string, error) {
+	if !isRoleTarget(target) {
+		// Имя контейнера передано явно - проверяем только, что оно известно.
+		if _, err := nodePort(a.nodes, target); err != nil {
+			return "", err
 		}
 		return target, nil
 	}
-}
 
-// probe опрашивает все узлы последовательно. Три узла по одному запросу с
-// уже открытым пулом - это единицы миллисекунд; параллельность здесь дала бы
-// выигрыш в пределах шума и лишнюю сложность.
-func (r *topologyResolver) probe(ctx context.Context) []Probe {
-	nodes := r.topo.Nodes()
-	probes := make([]Probe, 0, len(nodes))
-
-	for _, n := range nodes {
-		p := Probe{Node: n}
-		v, err := r.client.QueryValue(ctx, buildDSN(n), inRecoveryQuery)
-		switch {
-		case err != nil:
-			p.Err = err
-		default:
-			inRec, perr := parseInRecovery(v)
-			if perr != nil {
-				p.Err = perr
-			} else {
-				p.InRecovery = inRec
-			}
+	var primary, replica string
+	for _, name := range nodeNames(a.nodes) {
+		dsn, err := dsnFor(a.nodes, name)
+		if err != nil {
+			continue
 		}
-		probes = append(probes, p)
+		val, err := a.client.QueryValue(ctx, dsn, "SELECT pg_is_in_recovery()")
+		if err != nil {
+			// Узел недоступен - это нормально для упавшего стенда, идём дальше.
+			if a.log != nil {
+				a.log.Debugf("resolve: узел %s недоступен: %v", name, err)
+			}
+			continue
+		}
+		if asBool(val) {
+			if replica == "" {
+				replica = name
+			}
+		} else if primary == "" {
+			primary = name
+		}
+		if primary != "" && replica != "" {
+			break
+		}
 	}
-	return probes
+
+	switch target {
+	case roleNamePrimary:
+		if primary == "" {
+			return "", contextf(ErrNodeNotFound, "не найден primary среди узлов (%s)",
+				strings.Join(nodeNames(a.nodes), ", "))
+		}
+		return primary, nil
+	default:
+		if replica == "" {
+			return "", contextf(ErrNodeNotFound, "не найдена реплика среди узлов (%s)",
+				strings.Join(nodeNames(a.nodes), ", "))
+		}
+		return replica, nil
+	}
 }
 
-// firstLine обрезает stderr до первой строки: docker exec отдаёт весь поток,
-// а в сообщение об ошибке он не влезет.
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
+// asBool приводит результат QueryValue к bool (pgx отдаёт bool, но
+// промежуточные обёртки могут дать строку).
+func asBool(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return strings.EqualFold(t, "true") || t == "t" || t == "1"
+	default:
+		return strings.EqualFold(fmt.Sprintf("%v", v), "true")
 	}
-	return s
 }
