@@ -1,0 +1,110 @@
+# Walrus :: сценарий lock-contention
+#
+# Инъекция: на primary открыты две долгоживущие psql-сессии.
+#   holder - BEGIN; UPDATE walrus_lock_demo ...; SELECT pg_sleep(600)
+#            транзакция не закоммичена, строка id=1 заблокирована;
+#   waiter - BEGIN; UPDATE той же строки, поэтому ждёт transactionid-lock
+#            держателя (в pg_locks это granted=false).
+# Симптом: у сессии, которая держит relation-lock на walrus_lock_demo, есть
+# невыданная блокировка; pg_stat_activity показывает wait_event_type=Lock.
+# Лечение: pg_terminate_backend для держателя, затем добить демо-сессии.
+#
+# Почему для долгой транзакции используется shell, а не type=sql, и какой
+# вопрос остаётся архитектору - см. scenarios/NOTES.md.
+
+id: lock-contention
+title: "Зависшие транзакции: блокировка строки в walrus_lock_demo"
+
+inject:
+  # В seed-данных стенда таблиц нет, поэтому готовим свою.
+  # Отдельные шаги вместо multi-statement: sql-шаг выполняется через
+  # QueryValue, а не через psql.
+  - type: sql
+    target: primary
+    query: >-
+      CREATE TABLE IF NOT EXISTS walrus_lock_demo
+      (id integer PRIMARY KEY, value integer NOT NULL DEFAULT 0)
+
+  - type: sql
+    target: primary
+    query: >-
+      INSERT INTO walrus_lock_demo (id, value) VALUES (1, 0)
+      ON CONFLICT (id) DO NOTHING
+
+  # Держатель блокировки. psql уходит в фон: шаг shell обязан вернуться,
+  # иначе inject повиснет на pg_sleep. Соединение живёт, пока спит psql,
+  # транзакция не закоммичена - row lock удерживается.
+  - type: shell
+    target: primary
+    cmd: |
+      PGAPPNAME=walrus_lock_demo_holder nohup psql -U postgres -d postgres \
+        -c "BEGIN; UPDATE walrus_lock_demo SET value = value + 1 WHERE id = 1; SELECT pg_sleep(600);" \
+        >/tmp/walrus_lock_holder.log 2>&1 &
+      sleep 1
+
+  # Ожидающий: его UPDATE встанет в очередь за держателем.
+  - type: shell
+    target: primary
+    cmd: |
+      PGAPPNAME=walrus_lock_demo_waiter nohup psql -U postgres -d postgres \
+        -c "BEGIN; UPDATE walrus_lock_demo SET value = value + 1 WHERE id = 1; SELECT pg_sleep(600);" \
+        >/tmp/walrus_lock_waiter.log 2>&1 &
+      sleep 1
+
+detect:
+  # Ждём невыданную блокировку у сессии, которая уже держит relation-lock
+  # на демо-таблице. Так мы не ловим посторонние ожидания в других таблицах.
+  # transactionid-блокировка сама по себе не имеет relation, поэтому связь
+  # с таблицей идёт через уже выданные (granted) локи той же сессии.
+  - type: sql
+    target: primary
+    query: >-
+      SELECT count(*)
+      FROM pg_locks blocked
+      JOIN pg_stat_activity a ON a.pid = blocked.pid
+      WHERE NOT blocked.granted
+        AND a.datname = current_database()
+        AND a.pid <> pg_backend_pid()
+        AND EXISTS (
+          SELECT 1
+          FROM pg_locks held
+          JOIN pg_class c ON c.oid = held.relation
+          WHERE held.pid = a.pid
+            AND held.granted
+            AND c.relname = 'walrus_lock_demo'
+        )
+    expect_not: "0"
+    poll_interval: 2s
+    timeout: 60s
+
+hints:
+  - "Смотри pg_locks на primary: строки с granted=false - это ожидающие. Соедини их с pg_stat_activity по pid и посмотри на wait_event_type=Lock."
+  - "Найди, кто кого блокирует: SELECT pid, pg_blocking_pids(pid), wait_event_type, query FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;. Держатель - тот, у кого в pg_locks есть granted=true на transactionid."
+  - "Убей держателя транзакции: SELECT pg_terminate_backend(<pid>); после этого ожидающий UPDATE продолжится. Вторая демо-сессия тоже останется спать с открытой транзакцией - заверши и её."
+
+resolve:
+  # Держатель: granted=true и не ждёт. Явное имя application_name защищает
+  # от случайного убийства чужой транзакции.
+  - type: sql
+    target: primary
+    query: >-
+      SELECT pg_terminate_backend(pid)
+      FROM (
+        SELECT DISTINCT a.pid AS pid
+        FROM pg_locks l
+        JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE l.granted
+          AND a.wait_event_type IS DISTINCT FROM 'Lock'
+          AND a.application_name = 'walrus_lock_demo_holder'
+          AND a.pid <> pg_backend_pid()
+      ) s
+
+  # Ожидающий после снятия блокировки уходит в pg_sleep(600) и держит уже
+  # свою транзакцию. Добиваем всех участников демонстрации.
+  - type: sql
+    target: primary
+    query: >-
+      SELECT pg_terminate_backend(pid)
+      FROM pg_stat_activity
+      WHERE application_name LIKE 'walrus_lock_demo%'
+        AND pid <> pg_backend_pid()

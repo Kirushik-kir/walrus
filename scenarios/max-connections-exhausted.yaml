@@ -1,0 +1,152 @@
+# Walrus :: сценарий max-connections-exhausted
+#
+# Инъекция: снижаем max_connections до 25, перезапускаем primary и занимаем
+# все слоты, доступные обычным (не-superuser) ролям.
+# Симптом: новое подключение walrus_admin получает
+# "remaining connection slots are reserved for roles with the SUPERUSER attribute".
+# Лечение: снять нагрузку, вернуть max_connections=100 и перезапустить primary.
+#
+# ВАЖНО (проверено на живом стенде):
+#   * Patroni передаёт max_connections в PostgreSQL через командную строку
+#     (pg_settings.source = 'command line'). Поэтому ALTER SYSTEM пишет
+#     postgresql.auto.conf, но НЕ меняет действующее значение. Первый шаг
+#     оставлен как ловушка, которую видит учащийся; рабочий путь - edit-config.
+#   * Patroni отклоняет max_connections ниже 25 (IntValidator(min=25)) и
+#     молча откатывается на 100 с предупреждением в логе. Поэтому здесь 25,
+#     а не 5 из исходной постановки.
+#   * max_connections меняется только рестартом PostgreSQL.
+#   * superuser_reserved_connections=3: postgres (CLI, Patroni) продолжает
+#     подключаться, даже когда обычные слоты кончились. Это позволяет движку
+#     проверять симптом и выполнять resolve.
+#
+# Детали и обоснование выбора detect - в scenarios/NOTES.md.
+
+id: max-connections-exhausted
+title: "Исчерпание соединений: max_connections снижен и занят"
+
+inject:
+  # Ловушка: на Patroni-стенде этого недостаточно (см. шапку файла).
+  - type: sql
+    target: primary
+    query: "ALTER SYSTEM SET max_connections = 25;"
+
+  # Реальное изменение: параметр живёт в DCS Patroni.
+  # Ждём, пока Patroni подхватит DCS (loop_wait=10s) и выставит pending_restart,
+  # иначе немедленный restart применит ещё старое значение (проверено).
+  - type: shell
+    target: primary
+    cmd: |
+      /opt/patroni/bin/patronictl -c /etc/patroni/patroni.yml \
+        edit-config walrus -p max_connections=25 --force
+      for i in $(seq 1 25); do
+        pending=$(psql -U postgres -d postgres -tAc \
+          "select pending_restart from pg_settings where name='max_connections'")
+        if [ "$pending" = "t" ]; then break; fi
+        sleep 1
+      done
+
+  # Рестарт + ожидание + нагрузка в одном шаге. Движок резолвит target ДО
+  # запуска шага: отдельный шаг после restart пытался бы найти primary в момент,
+  # когда PostgreSQL ещё перезапускается, и падал с "primary not found".
+  #
+  # --role primary резолвит текущего лидера на стороне Patroni, поэтому шаг
+  # не зависит от того, какой контейнер оказался primary.
+  #
+  # Нагрузка. 30 попыток с запасом: обычных слотов max_connections -
+  # superuser_reserved_connections = 22, часть из них занимают walsender'ы.
+  # psql работает через локальный сокет (trust), поэтому пароль не нужен.
+  #
+  # Две волны с паузой: один залповый старт 30 psql оставляет один слот
+  # свободным. Во время шторма транзитные соединения занимают место, часть
+  # попыток получает FATAL, а после их выхода слот освобождается (проверено:
+  # 19 walrus_admin + 2 walsender = 21 из 22). Вторая волна добивает остаток.
+  - type: shell
+    target: primary
+    cmd: |
+      /opt/patroni/bin/patronictl -c /etc/patroni/patroni.yml \
+        restart walrus --role primary --force
+      for i in $(seq 1 60); do
+        inrec=$(psql -U postgres -d postgres -tAc \
+          "select pg_is_in_recovery()" 2>/dev/null)
+        if [ "$inrec" = "f" ]; then break; fi
+        sleep 1
+      done
+      sleep 3
+      for i in $(seq 1 30); do
+        PGAPPNAME=walrus_conn_flood nohup psql -U walrus_admin -d postgres \
+          -c "SELECT pg_sleep(600)" >/tmp/walrus_conn_flood_a_$i.log 2>&1 &
+      done
+      sleep 3
+      for i in $(seq 1 30); do
+        PGAPPNAME=walrus_conn_flood nohup psql -U walrus_admin -d postgres \
+          -c "SELECT pg_sleep(600)" >/tmp/walrus_conn_flood_b_$i.log 2>&1 &
+      done
+      sleep 2
+
+detect:
+  # Проверяем реальное исчерпание, а не просто смену конфига: все слоты,
+  # доступные не-superuser ролям, заняты. Именно в этот момент новая
+  # walrus_admin-сессия получает FATAL про зарезервированные слоты.
+  # В SQL считаем и client backend, и walsender: оба расходуют слоты.
+  - type: sql
+    target: primary
+    query: >-
+      SELECT (
+        (SELECT count(*)
+         FROM pg_stat_activity a
+         WHERE a.backend_type IN ('client backend', 'walsender')
+           AND NOT EXISTS (
+             SELECT 1 FROM pg_roles r
+             WHERE r.rolname = a.usename AND r.rolsuper
+           ))
+        >= current_setting('max_connections')::int
+           - current_setting('superuser_reserved_connections')::int
+      )
+    expect: "true"
+    poll_interval: 3s
+    timeout: 120s
+
+hints:
+  - "Сравни pg_settings.setting и pg_settings.source для max_connections: значение пришло из командной строки Patroni, а не из postgresql.conf. ALTER SYSTEM в auto.conf перекрыт."
+  - "После правки конфига смотри pending_restart (pg_settings) или колонку Pending restart в patronictl list: max_connections применяется только рестартом PostgreSQL."
+  - "Симптом - занятые слоты. Найди нагрузку: SELECT usename, application_name, state, count(*) FROM pg_stat_activity GROUP BY 1,2,3;. Заверши лишние сессии через pg_terminate_backend, затем верни значение в DCS: patronictl edit-config -p max_connections=100 и рестарт."
+  - "CLI и Patroni ходят под postgres (superuser), поэтому им доступны superuser_reserved_connections=3 слотов даже при исчерпании обычных."
+
+resolve:
+  # Сначала освобождаем слоты: иначе новая psql-сессия для проверки
+  # pending_restart не сможет подключиться (все superuser-слоты заняты
+  # Patroni и пулом движка).
+  - type: sql
+    target: primary
+    query: >-
+      SELECT pg_terminate_backend(pid)
+      FROM pg_stat_activity
+      WHERE application_name = 'walrus_conn_flood'
+        AND pid <> pg_backend_pid()
+
+  - type: sql
+    target: primary
+    query: "ALTER SYSTEM RESET max_connections;"
+
+  # Возвращаем базовое значение стенда и перезапускаем только если оно ещё
+  # не применено. Так resolve идемпотентен: после ручного исправления и
+  # команды done лишнего рестарта не будет.
+  # После освобождения слотов psql снова может подключиться, поэтому ждём
+  # pending_restart надёжно.
+  - type: shell
+    target: primary
+    cmd: |
+      /opt/patroni/bin/patronictl -c /etc/patroni/patroni.yml \
+        edit-config walrus -p max_connections=100 --force
+      current=$(psql -U postgres -d postgres -tAc \
+        "select current_setting('max_connections')")
+      if [ "$current" != "100" ]; then
+        for i in $(seq 1 25); do
+          pending=$(psql -U postgres -d postgres -tAc \
+            "select pending_restart from pg_settings where name='max_connections'")
+          if [ "$pending" = "t" ]; then break; fi
+          sleep 1
+        done
+        /opt/patroni/bin/patronictl -c /etc/patroni/patroni.yml \
+          restart walrus --role primary --force
+      fi

@@ -89,3 +89,36 @@ CLI вычисляет таймаут "проверки перед solved" ка�
 `max(detect.timeout, detect.poll_interval*5)`. Сценарий без `timeout`
 и с большим `poll_interval` получит длинную проверку - это ожидаемо,
 но неочевидно.
+
+## 10. Долгоживущая транзакция: shell + фоновый psql
+
+`Step.Type=sql` выполняет один запрос через `QueryValue` и возвращает
+соединение в пул - транзакция без `COMMIT` откатится. `pg_sleep(600)` внутри
+sql-шага, наоборот, повесит inject на 10 минут. Для сценариев с удержанием
+блокировки запускайте psql в фоне из `type: shell` и давайте шагу завершиться:
+
+    PGAPPNAME=walrus_lock_demo_holder nohup psql -U postgres -d postgres \
+      -c "BEGIN; UPDATE ...; SELECT pg_sleep(600);" \
+      >/tmp/walrus_lock_holder.log 2>&1 &
+    sleep 1
+
+Почему не добавляем новый `Step.Type` без согласования - см. `NOTES.md`.
+
+## 11. Параметрами управляет Patroni, а не ALTER SYSTEM
+
+`max_connections` и другие параметры из `bootstrap.dcs.parameters` Patroni
+передаёт в PostgreSQL через командную строку. Поэтому `ALTER SYSTEM` пишет
+`postgresql.auto.conf`, но действующее значение не меняется
+(`pg_settings.source = 'command line'`). Меняйте значение в DCS:
+
+    patronictl -c /etc/patroni/patroni.yml edit-config walrus \
+      -p max_connections=25 --force
+
+и ждите `pending_restart=true` перед рестартом: Patroni подхватывает DCS
+раз в `loop_wait` (10s). Отдельная ловушка - `target: primary` резолвится
+перед каждым шагом; шаг сразу после рестарта может не найти primary, пока
+PostgreSQL поднимается. Объединяйте рестарт и зависящие от него действия
+в один shell-шаг и ждите `pg_is_in_recovery() = false` внутри него.
+
+`max_connections` ниже 25 Patroni отклоняет (`IntValidator(min=25)`) и
+откатывается на 100. Минимальное допустимое значение на этом стенде - 25.

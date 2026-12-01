@@ -1,0 +1,57 @@
+# Walrus :: сценарий orphaned-replication-slot
+#
+# Инъекция: на primary создан физический слот репликации, к которому никто
+# не подключён (имитация "реплику снесли, слот забыли").
+# Симптом: pg_replication_slots.active = false. PostgreSQL не может удалить WAL,
+# который нужен слоту, поэтому pg_wal растёт.
+# Лечение: pg_drop_replication_slot('orphaned_slot_demo').
+#
+# Это самый безопасный сценарий: он не рвёт соединения и не трогает живые
+# процессы, только удерживает WAL.
+#
+# Детали - в scenarios/NOTES.md.
+
+id: orphaned-replication-slot
+title: "Забытый слот репликации: неактивный слот удерживает WAL"
+
+inject:
+  # Идемпотентно: повторный запуск после прерванной сессии не падает на
+  # "replication slot already exists". Если слот уже есть, SELECT не вернёт
+  # строк - RunStep для type=sql терпит ErrNoRows.
+  - type: sql
+    target: primary
+    query: >-
+      SELECT pg_create_physical_replication_slot('orphaned_slot_demo')
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_replication_slots WHERE slot_name = 'orphaned_slot_demo'
+      )
+
+detect:
+  # Намеренно про конкретный слот, а не "любой active=false": Patroni держит
+  # собственные слоты pg1/pg3, и при кратком отключении реплики такой слот
+  # тоже станет неактивным - детектор сработал бы ложно.
+  - type: sql
+    target: primary
+    query: >-
+      SELECT count(*)
+      FROM pg_replication_slots
+      WHERE slot_name = 'orphaned_slot_demo'
+        AND active = false
+    expect_not: "0"
+    poll_interval: 2s
+    timeout: 60s
+
+hints:
+  - "Смотри pg_replication_slots на primary: slot_type, active, restart_lsn. Неактивный физический слот означает, что потребителя нет."
+  - "Неактивный слот удерживает WAL от переработки: PostgreSQL обязан хранить всё, начиная с restart_lsn, даже если реплики давно нет. Проверь размер pg_wal."
+  - "Удали слот: SELECT pg_drop_replication_slot('orphaned_slot_demo'); Если слот вдруг active, сначала разберись, кто к нему подключён."
+
+resolve:
+  # Идемпотентно: если слот уже удалён, SELECT не вернёт строк.
+  - type: sql
+    target: primary
+    query: >-
+      SELECT pg_drop_replication_slot('orphaned_slot_demo')
+      WHERE EXISTS (
+        SELECT 1 FROM pg_replication_slots WHERE slot_name = 'orphaned_slot_demo'
+      )
