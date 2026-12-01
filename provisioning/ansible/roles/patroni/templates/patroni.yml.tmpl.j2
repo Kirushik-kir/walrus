@@ -90,6 +90,10 @@ bootstrap:
         - createrole
         - createdb
 
+  #Seed-data выполняется один раз в конце bootstrap, когда Postgres уже
+  #стартовал с итоговыми параметрами (в т.ч. shared_preload_libraries).
+  post_init: {{ walrus_seed_data_script }}
+
 postgresql:
   listen: "0.0.0.0:{{ walrus_pg_port }}"
   connect_address: "${WALRUS_PG_CONNECT_ADDRESS}"
@@ -107,6 +111,15 @@ postgresql:
 
   parameters:
     unix_socket_directories: /var/run/postgresql
+
+    #Локальные параметры имеют приоритет над bootstrap.dcs.parameters и
+    #попадают в сгенерированный postgresql.conf при первом же старте узла.
+    #shared_preload_libraries требует перезапуска: при чистом bootstrap
+    #перезапуск не нужен (библиотека активна с первого старта); при изменении
+    #на уже работающем кластере потребовался бы patronictl restart.
+    shared_preload_libraries: 'pg_stat_statements'
+    pg_stat_statements.max: 10000
+    pg_stat_statements.track: 'all'
 
   #pg_rewind используется при возврате бывшего лидера в строй
   pg_rewind:

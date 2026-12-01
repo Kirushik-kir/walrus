@@ -9,3 +9,6 @@ walrus_patroni_pip_packages:
 walrus_patroni_user: postgres
 walrus_patroni_group: postgres
 walrus_patroni_bin: "{{ walrus_patroni_venv }}/bin/patroni"
+
+#seed-data: Patroni дёргает этот скрипт один раз в конце bootstrap (post_init).
+walrus_seed_data_script: /usr/local/bin/walrus-seed-data.sh

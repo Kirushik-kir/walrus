@@ -1,0 +1,31 @@
+#!/bin/bash
+#{{ ansible_managed }}
+#Seed-данные кластера. Patroni вызывает скрипт один раз в конце bootstrap
+#(bootstrap.post_init) и передаёт conninfo суперпользователя первым аргументом.
+#К этому моменту Postgres уже стартован с итоговой конфигурацией, включая
+#shared_preload_libraries, поэтому CREATE EXTENSION не требует отдельного
+#patronictl restart.
+set -euo pipefail
+
+DSN="${1:?Patroni должен передать DSN подключения}"
+
+#Внимание: psql НЕ подставляет свои :variables, когда SQL приходит через
+#stdin, поэтому учётные данные подставляются Jinja на этапе сборки образа.
+#$$ в теле DO экранируется для unquoted heredoc как \$\$.
+psql -v ON_ERROR_STOP=1 -X -q "$DSN" <<SQL
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+--Patroni создаёт bootstrap.users ПОСЛЕ post_init (postgresql/bootstrap.py),
+--поэтому роль здесь создаём сами, если её ещё нет. Атрибуты те же, что в
+--bootstrap.users шаблона patroni.yml: последующий ALTER ROLE от Patroni
+--подтвердит их и сохранит выданное ниже членство в pg_monitor.
+DO \$\$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{{ walrus_admin_user }}') THEN
+        CREATE ROLE {{ walrus_admin_user }} LOGIN CREATEROLE CREATEDB PASSWORD '{{ walrus_admin_password }}';
+    END IF;
+END;
+\$\$;
+
+GRANT pg_monitor TO {{ walrus_admin_user }};
+SQL
