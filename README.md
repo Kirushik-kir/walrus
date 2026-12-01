@@ -258,6 +258,26 @@ Walrus выполнит шаги `resolve` (откатит инъекцию, в�
 без внешних секретов — это осознанное решение для локальной лабы, не для
 публичного продакшена).
 
+В базе данных три роли — у каждой своя задача (принцип least privilege):
+
+| Роль | Пароль | Атрибуты | Зачем нужна |
+|---|---|---|---|
+| `postgres` | `walrus` | superuser, login, createrole, createdb, replication | Управление кластером Patroni: `initdb`/bootstrap, создание ролей, `CREATE EXTENSION`, `pg_rewind`. Сейчас также дефолтный пользователь CLI (`defaultDBUser` в `cmd/walrus/internal/cli/topology.go`). |
+| `replicator` | `walrus` | login, replication; **не** superuser | `pg_basebackup` и streaming-репликация; пароль лежит в `.pgpass`. |
+| `walrus_admin` | `walrus_admin` | login, createrole, createdb; **не** superuser; член `pg_monitor` | Учебный пользователь и цель для `GRANT pg_monitor`: можно тренировать права и мониторинг, не давая superuser. |
+
+`pg_monitor` — встроенная роль PostgreSQL, не расширение. Единственный её член
+у нас — `walrus_admin`: он видит `pg_stat_activity`, `pg_stat_database` и другие
+monitoring-вью, но не может, например, `CREATE TABLE` или `CREATE EXTENSION`.
+
+Все три роли одинаковы на `walrus-pg1` / `walrus-pg2` / `walrus-pg3`: каталог
+ролей реплицируется с primary.
+
+> Комментарий в `patroni.yml.tmpl.j2` называет `walrus_admin` «человеческим
+> пользователем для сценариев», но по факту CLI сейчас подключается как
+> `postgres`. Роль остаётся демонстрационной и используется для отработки прав
+> и мониторинга.
+
 ### 1.3. КРИТИЧНО: два разных пространства имён
 
 Это самая частая ловушка при написании сценариев.
