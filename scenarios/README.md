@@ -111,8 +111,10 @@ sql-шага, наоборот, повесит inject на 10 минут. Для
 `postgresql.auto.conf`, но действующее значение не меняется
 (`pg_settings.source = 'command line'`). Меняйте значение в DCS:
 
-    patronictl -c /etc/patroni/patroni.yml edit-config walrus \
-      -p max_connections=25 --force
+    patronictl edit-config walrus -p max_connections=25 --force
+
+`patronictl` уже лежит в `PATH` контейнера, а путь к конфигу Patroni задан
+через `PATRONICTL_CONFIG_FILE=/etc/patroni/patroni.yml` — явный `-c` не нужен.
 
 и ждите `pending_restart=true` перед рестартом: Patroni подхватывает DCS
 раз в `loop_wait` (10s). Отдельная ловушка - `target: primary` резолвится

@@ -89,9 +89,11 @@ setting = 100, source = command line, pending_restart = f
 Рабочий путь - изменить параметр в DCS:
 
 ```sh
-patronictl -c /etc/patroni/patroni.yml edit-config walrus \
-  -p max_connections=25 --force
+patronictl edit-config walrus -p max_connections=25 --force
 ```
+
+`patronictl` доступен по имени; конфиг подхватывается из
+`PATRONICTL_CONFIG_FILE=/etc/patroni/patroni.yml`, поэтому `-c` не нужен.
 
 После этого Patroni на очередном цикле (`loop_wait=10s`) видит расхождение и
 выставляет `pending_restart=true`. Только тогда `patronictl restart` применит

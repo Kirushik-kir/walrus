@@ -284,6 +284,11 @@ walrus reset
 `psql`, `patronictl`, `etcdctl`, `pgrep`/`pkill` (пакет `procps`), `psmisc`,
 `tcpdump`, `jq`.
 
+`patronictl` и `etcdctl` доступны по имени, без полного пути. Для
+`patronictl` путь к конфигу задан через
+`PATRONICTL_CONFIG_FILE=/etc/patroni/patroni.yml`, поэтому `-c` не нужен:
+достаточно `patronictl list`.
+
 Сеть: `walrus-net`, адресация узлов — через Docker DNS (имена контейнеров),
 статические IP не используются. Это позволяет кластеру переживать
 `docker compose down -v && up -d` без правки конфигов.
