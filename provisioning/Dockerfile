@@ -56,7 +56,16 @@ RUN python3 -m venv /opt/ansible/venv \
     && /opt/ansible/venv/bin/pip install --no-cache-dir --upgrade pip \
     && /opt/ansible/venv/bin/pip install --no-cache-dir "ansible-core==2.16.6"
 
-ENV PATH=/opt/ansible/venv/bin:/opt/patroni/venv/bin:${PATH}
+#Patroni ставится Ansible-ролью в /opt/patroni (не в /opt/patroni/venv):
+#туда же pip кладёт patroni/patronictl и остальные консольные скрипты.
+#Этот PATH нужен и в неинтерактивных exec-сессиях, поэтому задаётся ENV,
+#а не в .bashrc/.profile. etcdctl ставится пакетом Debian в /usr/bin.
+#patronictl без -c ищет ~/.config/patroni/patronictl.yaml (путь зависит от
+#пользователя) и не знает scope/DCS. Указываем на реальный patroni.yml,
+#который entrypoint рендерит при старте: тогда `patronictl list` работает
+#сразу, без явного -c.
+ENV PATH=/opt/ansible/venv/bin:/opt/patroni/bin:${PATH} \
+    PATRONICTL_CONFIG_FILE=/etc/patroni/patroni.yml
 
 #--- 4. Провижининг образа ---------------------------------------------------
 #cwd = каталог ansible: относительные пути roles_path/inventory в ansible.cfg

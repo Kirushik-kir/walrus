@@ -63,8 +63,7 @@ docker compose up -d
 проверьте, что всё поднялось:
 
 ```bash
-docker exec -it walrus-pg1 \
-  /opt/patroni/bin/patronictl -c /etc/patroni/patroni.yml list
+docker exec -it walrus-pg1 patronictl list
 ```
 
 Вы должны увидеть таблицу примерно такого вида:
@@ -315,8 +314,7 @@ DCS-слой абстрагирован от конкретной реализа
 docker compose build        # ~4-6 минут, провижининг внутри образа
 docker compose up -d
 # подождать: dcs-узлы healthy ~20с, patroni-узлы — до 2 минут
-docker exec -it walrus-pg1 \
-  /opt/patroni/bin/patronictl -c /etc/patroni/patroni.yml list
+docker exec -it walrus-pg1 patronictl list
 # ожидается: 1 Leader + 2 Replica, все running/streaming
 ```
 

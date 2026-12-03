@@ -3,7 +3,7 @@
 #
 #docker compose up -d --build
 #docker compose ps
-#docker exec -it walrus-pg1 patronictl -c /etc/patroni/patroni.yml list
+#docker exec -it walrus-pg1 patronictl list
 #
 #Раскладка:
 #dcs1..3    - DCS (кворум 2 из 3)
