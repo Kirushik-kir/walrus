@@ -231,12 +231,13 @@ func solveLoop(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
 			return finishSolved(ctx, eng, sc, st, out)
 
 		case cmdGiveUp:
+			printSolution(out, sc)
 			fctx, cancel := finishContext(ctx)
 			defer cancel()
 			if _, err := eng.Finish(fctx, store.StatusGaveUp); err != nil {
 				return err
 			}
-			fmt.Fprintln(out, "Решения показаны, стенд восстановлен.")
+			fmt.Fprintln(out, "Стенд восстановлен, сессия закрыта как gave_up.")
 			return nil
 
 		case cmdQuit:
@@ -244,6 +245,35 @@ func solveLoop(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
 
 		default:
 			fmt.Fprintln(out, "Неизвестная команда. Доступно: hint | done | giveup")
+		}
+	}
+}
+
+// printSolution показывает всё, что было скрыто до сдачи: подсказки и шаги
+// resolve. resolve-команды полезны как разбор: для большинства сценариев это
+// и есть лечение (снять SIGSTOP, удалить слот, terminate backend и т.п.).
+func printSolution(out io.Writer, sc *scenario.Scenario) {
+	fmt.Fprintln(out, "\nРешение:")
+	if len(sc.Hints) == 0 {
+		fmt.Fprintln(out, "  Подсказок нет.")
+	} else {
+		fmt.Fprintln(out, "  Подсказки:")
+		for i, hint := range sc.Hints {
+			fmt.Fprintf(out, "  %d. %s\n", i+1, hint)
+		}
+	}
+
+	if len(sc.Resolve) > 0 {
+		fmt.Fprintln(out, "  Команды восстановления (resolve):")
+		for i, step := range sc.Resolve {
+			fmt.Fprintf(out, "  %d. %s -> %s\n", i+1, step.Type, step.Target)
+			text := step.Cmd
+			if step.Type == scenario.StepTypeSQL {
+				text = step.Query
+			}
+			for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+				fmt.Fprintf(out, "     %s\n", strings.TrimSpace(line))
+			}
 		}
 	}
 }

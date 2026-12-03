@@ -87,6 +87,34 @@ detect:
 	}
 }
 
+func TestPrintSolution(t *testing.T) {
+	sc := &scenario.Scenario{
+		Hints: []string{"первая подсказка", "вторая подсказка"},
+		Resolve: []scenario.Step{{
+			Type:   "sql",
+			Target: "primary",
+			Query:  "SELECT pg_drop_replication_slot('orphaned_slot_demo')",
+		}},
+	}
+
+	buf := &bytes.Buffer{}
+	printSolution(buf, sc)
+	got := buf.String()
+	for _, want := range []string{
+		"Решение:",
+		"Подсказки:",
+		"1. первая подсказка",
+		"2. вторая подсказка",
+		"Команды восстановления",
+		"sql -> primary",
+		"pg_drop_replication_slot('orphaned_slot_demo')",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("в решении нет %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestFindScenario_ByIDAndTitle(t *testing.T) {
 	scs := []*scenario.Scenario{
 		{ID: 1, Title: "replication-lag"},
