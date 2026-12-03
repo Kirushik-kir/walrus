@@ -64,6 +64,7 @@ func Execute() error {
 				return err
 			}
 			opts.nodes = nodes
+			opts.scenariosDir = resolveScenariosDir(opts.scenariosDir)
 			return nil
 		},
 	}
@@ -72,7 +73,7 @@ func Execute() error {
 	root.SetErr(opts.errOut)
 
 	pf := root.PersistentFlags()
-	pf.StringVar(&opts.scenariosDir, "scenarios-dir", "scenarios", "каталог со сценариями")
+	pf.StringVar(&opts.scenariosDir, "scenarios-dir", "", "каталог со сценариями (по умолчанию ищется ./scenarios, затем рядом с бинарником и в <prefix>/share/walrus/scenarios)")
 	pf.StringVar(&opts.stateDB, "state-db", "", "путь к SQLite с состоянием (по умолчанию ~/.walrus/state.db)")
 	pf.StringArrayVar(&opts.nodeSpecs, "node", nil, "переопределение узла name=port (можно несколько раз)")
 

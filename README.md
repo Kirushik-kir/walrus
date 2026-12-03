@@ -83,20 +83,57 @@ docker exec -it walrus-pg1 patronictl list
 ограничения" и раздел 2 полностью, там описана топология на случай, если
 нужно диагностировать саму установку.
 
-### 0.3. Собираем CLI (один раз)
+### 0.3. Ставим CLI (один раз)
 
 ```bash
-go build -o walrus ./cmd/walrus
+make install
 ```
 
-Это создаст исполняемый файл `walrus` в текущей директории. Дальше в этом
-разделе команды даны как `./walrus ...` — если вы положили бинарник в PATH,
-можно без `./`.
+Бинарник попадёт в `$(go env GOBIN)`, а если он не задан — в
+`$(go env GOPATH)/bin` (обычно `~/go/bin`). Добавьте этот каталог в `PATH`
+один раз:
+
+```bash
+export PATH="$(go env GOPATH)/bin:$PATH"
+```
+
+Строку нужно положить в `~/.zshrc` или `~/.bashrc`, чтобы она работала в
+новых терминалах. Если нужен другой каталог:
+
+```bash
+make install BINDIR=/usr/local/bin
+```
+
+`make install` кладёт сценарии в `<prefix>/share/walrus/scenarios`
+(например, `~/go/share/walrus/scenarios` или
+`/usr/local/share/walrus/scenarios`). `walrus` ищет их в таком порядке:
+`--scenarios-dir`, `WALRUS_SCENARIOS_DIR`, `./scenarios`, каталог
+`scenarios` рядом с бинарником, `<prefix>/share/walrus/scenarios`. Поэтому
+`walrus list` и `walrus run ...` работают из любой директории, а при запуске
+из корня репозитория по-прежнему используются локальные `scenarios/`.
+
+Если нужен только локальный бинарник в репозитории — `make build` создаст
+`./walrus`.
+
+На каждой машине собирать заново не нужно: бинарник статический
+(`CGO_ENABLED=0`). Соберите дистрибутив один раз и распакуйте на остальные
+хосты той же ОС/архитектуры:
+
+```bash
+make dist                       # dist/walrus-<os>-<arch>.tar.gz
+# внутри: bin/walrus + share/walrus/scenarios
+tar -C /usr/local -xzf dist/walrus-darwin-arm64.tar.gz
+# для Linux-хостов: make dist GOOS=linux GOARCH=amd64
+```
+
+Альтернатива — выполнить `make install` на каждой машине, где есть Go.
+CLI должен запускаться там, где доступен Docker-сокет стенда; внутрь
+контейнеров `walrus` класть не нужно.
 
 ### 0.4. Смотрим, какие сценарии есть
 
 ```bash
-./walrus list
+walrus list
 ```
 
 Выведет таблицу: ID сценария, название, ваше лучшее время (пока будет
@@ -107,7 +144,7 @@ go build -o walrus ./cmd/walrus
 ### 0.5. Запускаем первый сценарий
 
 ```bash
-./walrus run replication-lag
+walrus run replication-lag
 ```
 
 Происходит следующее (вы это увидите в выводе):
@@ -204,7 +241,7 @@ Walrus выполнит шаги `resolve` (откатит инъекцию, в�
 Между попытками (или если что-то пошло не так и хочется начать с нуля):
 
 ```bash
-./walrus reset
+walrus reset
 ```
 
 Это полностью пересоздаёт кластер с нуля. **Ваша история попыток и рекорды
@@ -216,7 +253,7 @@ Walrus выполнит шаги `resolve` (откатит инъекцию, в�
 
 ### 0.11. Что дальше
 
-- `./walrus list` снова — проверить, записалось ли время.
+- `walrus list` снова — проверить, записалось ли время.
 - Прочитать раздел 9 ("Готовые сценарии") — что именно происходило "под
   капотом" в `replication-lag`.
 - Раздел 7 ("Известные ограничения") — важно прочитать перед тем, как
@@ -318,10 +355,11 @@ docker exec -it walrus-pg1 patronictl list
 # ожидается: 1 Leader + 2 Replica, все running/streaming
 ```
 
-Сборка CLI:
+Установка CLI:
 
 ```bash
-go build -o walrus ./cmd/walrus
+make install        # в GOBIN/GOPATH/bin
+# или: make install BINDIR=/usr/local/bin
 ```
 
 ---
@@ -330,10 +368,11 @@ go build -o walrus ./cmd/walrus
 
 ### 3.1. `walrus list`
 
-Показывает все доступные сценарии из директории `scenarios/` (флаг
-`--scenarios-dir`, по умолчанию `scenarios`): ID, название, лучшее время
-прохождения (или `-`, если рекорда ещё нет). Docker для `list` не нужен —
-читается только локальная SQLite-база.
+Показывает все доступные сценарии (флаг `--scenarios-dir`; по умолчанию
+каталог ищется как `./scenarios`, рядом с бинарником и в
+`<prefix>/share/walrus/scenarios`): ID, название, лучшее время прохождения
+(или `-`, если рекорда ещё нет). Docker для `list` не нужен — читается
+только локальная SQLite-база.
 
 ### 3.2. `walrus run <scenario-id>`
 
@@ -376,7 +415,7 @@ Ctrl+C во время работы предлагает восстановит�
 
 | Флаг | Назначение | По умолчанию |
 |---|---|---|
-| `--scenarios-dir` | директория со сценариями | `scenarios` |
+| `--scenarios-dir` | директория со сценариями | автопоиск: `./scenarios`, рядом с бинарником, `<prefix>/share/walrus/scenarios` |
 | `--state-db` | путь к SQLite-файлу состояния | `~/.walrus/state.db` |
 | `--node` | переопределение `имя=порт` для конкретного узла (можно указывать несколько раз) | порты 5432/5433/5434 из раздела 1.1 |
 

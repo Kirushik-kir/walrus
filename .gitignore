@@ -1,4 +1,5 @@
 /walrus
+/dist/
 *.db
 .walrus/
 .env
