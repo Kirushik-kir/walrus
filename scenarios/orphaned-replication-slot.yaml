@@ -11,8 +11,9 @@
 #
 # Детали - в scenarios/NOTES.md.
 
-id: orphaned-replication-slot
-title: "Забытый слот репликации: неактивный слот удерживает WAL"
+id: 4
+title: orphaned-replication-slot
+description: "Забытый слот репликации: неактивный слот удерживает WAL"
 
 inject:
   # Идемпотентно: повторный запуск после прерванной сессии не падает на

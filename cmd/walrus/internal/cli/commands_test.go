@@ -1,7 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +17,8 @@ import (
 // из-за чего Recheck возвращал "исправлено" при живом симптоме.
 func TestRecheckTimeout_ReplicationLag(t *testing.T) {
 	sc := &scenario.Scenario{
-		ID: "replication-lag",
+		ID:    1,
+		Title: "replication-lag",
 		Detect: []scenario.Detect{{
 			Type:         "sql",
 			Target:       "primary",
@@ -27,6 +32,89 @@ func TestRecheckTimeout_ReplicationLag(t *testing.T) {
 	}
 	if got <= 5*time.Second {
 		t.Fatal("recheck снова короче прежней константы - правка откатилась")
+	}
+}
+
+func TestList_HeaderAndColumns(t *testing.T) {
+	dir := t.TempDir()
+	const content = `id: 7
+title: replication-lag
+description: "Репликация отстаёт"
+inject:
+  - type: shell
+    target: primary
+    cmd: "echo hi"
+detect:
+  - type: sql
+    target: primary
+    query: "SELECT 1"
+    expect: "1"
+    poll_interval: 1s
+`
+	if err := os.WriteFile(filepath.Join(dir, "s.yaml"), []byte(content), 0o600); err != nil {
+		t.Fatalf("запись сценария: %v", err)
+	}
+
+	buf := &bytes.Buffer{}
+	cmd := newListCommand(&rootOptions{
+		scenariosDir: dir,
+		stateDB:      filepath.Join(dir, "state.db"),
+	})
+	cmd.SetOut(buf)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+
+	fields := strings.Fields(buf.String())
+	wantHeader := []string{"ID", "TITLE", "DESCRIPTION", "BEST"}
+	if len(fields) < len(wantHeader)+3 {
+		t.Fatalf("слишком короткий вывод: %q", buf.String())
+	}
+	for i, want := range wantHeader {
+		if fields[i] != want {
+			t.Fatalf("колонка %d = %q, ожидалось %q (вывод: %q)", i, fields[i], want, buf.String())
+		}
+	}
+	row := fields[len(wantHeader):]
+	if row[0] != "7" || row[1] != "replication-lag" {
+		t.Fatalf("строка = %v, ожидались id 7 и title replication-lag", row)
+	}
+	if row[len(row)-1] != "-" {
+		t.Fatalf("BEST = %q, ожидался прочерк", row[len(row)-1])
+	}
+	if !strings.Contains(buf.String(), "Репликация отстаёт") {
+		t.Fatalf("в выводе нет description: %q", buf.String())
+	}
+}
+
+func TestFindScenario_ByIDAndTitle(t *testing.T) {
+	scs := []*scenario.Scenario{
+		{ID: 1, Title: "replication-lag"},
+		{ID: 2, Title: "lock-contention"},
+	}
+
+	for _, tc := range []struct{ ref, want string }{
+		{"1", "replication-lag"},
+		{"replication-lag", "replication-lag"},
+		{" 2 ", "lock-contention"},
+	} {
+		sc, err := findScenario(scs, tc.ref)
+		if err != nil {
+			t.Fatalf("findScenario(%q): %v", tc.ref, err)
+		}
+		if sc.Title != tc.want {
+			t.Fatalf("findScenario(%q) = %q, ожидалось %q", tc.ref, sc.Title, tc.want)
+		}
+	}
+
+	if _, err := findScenario(scs, "3"); err == nil {
+		t.Fatal("несуществующий числовой id должен давать ошибку")
+	}
+	if _, err := findScenario(scs, "unknown"); err == nil {
+		t.Fatal("несуществующий title должен давать ошибку")
+	}
+	if _, err := findScenario(scs, ""); err == nil {
+		t.Fatal("пустая ссылка должна давать ошибку")
 	}
 }
 

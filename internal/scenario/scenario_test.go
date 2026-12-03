@@ -5,14 +5,16 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
 const validScenario = `
-id: replication-lag
-title: "Репликация отстаёт"
+id: 1
+title: replication-lag
+description: "Репликация отстаёт"
 inject:
   - type: shell
     target: replica
@@ -52,11 +54,17 @@ func TestLoad_Valid(t *testing.T) {
 		t.Fatalf("неожиданная ошибка: %v", err)
 	}
 
-	if sc.ID != "replication-lag" {
-		t.Errorf("ID = %q, ожидалось %q", sc.ID, "replication-lag")
+	if sc.ID != 1 {
+		t.Errorf("ID = %d, ожидалось 1", sc.ID)
 	}
-	if sc.Title == "" {
-		t.Error("Title пуст")
+	if sc.Title != "replication-lag" {
+		t.Errorf("Title = %q, ожидалось %q", sc.Title, "replication-lag")
+	}
+	if sc.Description == "" {
+		t.Error("Description пуст")
+	}
+	if sc.StorageKey() != sc.Title {
+		t.Errorf("StorageKey = %q, ожидалось title %q", sc.StorageKey(), sc.Title)
 	}
 	if len(sc.Inject) != 1 || len(sc.Resolve) != 1 {
 		t.Fatalf("inject/resolve: %d/%d, ожидалось 1/1", len(sc.Inject), len(sc.Resolve))
@@ -117,7 +125,7 @@ func TestLoad_HintsOptional(t *testing.T) {
 }
 
 func TestLoad_MissingID(t *testing.T) {
-	content := strings.Replace(validScenario, "id: replication-lag\n", "", 1)
+	content := strings.Replace(validScenario, "id: 1\n", "", 1)
 
 	_, err := loadString(t, content)
 	if !errors.Is(err, ErrValidation) {
@@ -129,7 +137,7 @@ func TestLoad_MissingID(t *testing.T) {
 }
 
 func TestLoad_MissingTitle(t *testing.T) {
-	content := strings.Replace(validScenario, "title: \"Репликация отстаёт\"\n", "", 1)
+	content := strings.Replace(validScenario, "title: replication-lag\n", "", 1)
 
 	_, err := loadString(t, content)
 	if !errors.Is(err, ErrValidation) {
@@ -140,9 +148,22 @@ func TestLoad_MissingTitle(t *testing.T) {
 	}
 }
 
+func TestLoad_MissingDescription(t *testing.T) {
+	content := strings.Replace(validScenario, "description: \"Репликация отстаёт\"\n", "", 1)
+
+	_, err := loadString(t, content)
+	if !errors.Is(err, ErrValidation) {
+		t.Fatalf("ожидалась ErrValidation, получено %v", err)
+	}
+	if !strings.Contains(err.Error(), "description:") {
+		t.Errorf("в тексте ошибки нет упоминания description: %v", err)
+	}
+}
+
 func TestLoad_EmptyInject(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject: []
 detect:
   - type: sql
@@ -161,8 +182,9 @@ detect:
 }
 
 func TestLoad_EmptyDetect(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: shell
     target: primary
@@ -178,8 +200,9 @@ inject:
 }
 
 func TestLoad_StepShellWithQuery(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: shell
     target: primary
@@ -205,8 +228,9 @@ detect:
 }
 
 func TestLoad_StepSQLWithCmd(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: sql
     target: primary
@@ -229,8 +253,9 @@ detect:
 }
 
 func TestLoad_StepInvalidType(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: http
     target: primary
@@ -252,8 +277,9 @@ detect:
 }
 
 func TestLoad_StepEmptyTarget(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: shell
     target: ""
@@ -275,8 +301,9 @@ detect:
 }
 
 func TestLoad_DetectInvalidType(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: shell
     target: primary
@@ -298,8 +325,9 @@ detect:
 }
 
 func TestLoad_DetectBothExpect(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: shell
     target: primary
@@ -322,8 +350,9 @@ detect:
 }
 
 func TestLoad_DetectNoExpect(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: shell
     target: primary
@@ -344,8 +373,9 @@ detect:
 }
 
 func TestLoad_DetectNullExpectTreatedAsAbsent(t *testing.T) {
-	content := `id: x
+	content := `id: 1
 title: "X"
+description: "X"
 inject:
   - type: shell
     target: primary
@@ -436,7 +466,7 @@ func TestLoad_UnknownTopLevelKey(t *testing.T) {
 }
 
 func TestLoad_MultipleDocuments(t *testing.T) {
-	content := validScenario + "\n---\nid: second\ntitle: \"Second\"\n"
+	content := validScenario + "\n---\nid: 2\ntitle: \"Second\"\ndescription: \"Second\"\n"
 
 	_, err := loadString(t, content)
 	if !errors.Is(err, ErrValidation) {
@@ -474,7 +504,7 @@ detect: []
 	}
 
 	msg := err.Error()
-	for _, want := range []string{"id:", "title:", "inject", "detect"} {
+	for _, want := range []string{"id:", "title:", "description:", "inject", "detect"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("в составной ошибке нет %q: %v", want, err)
 		}
@@ -515,11 +545,33 @@ func TestLoadDir_DuplicateID(t *testing.T) {
 	}
 }
 
+func TestLoadDir_DuplicateTitle(t *testing.T) {
+	dir := t.TempDir()
+	writeDir := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("запись %s: %v", name, err)
+		}
+	}
+	// Разные id, один и тот же title: по title тоже запускают, поэтому
+	// неоднозначность должна отлавливаться.
+	writeDir("a.yaml", validScenario)
+	writeDir("b.yaml", strings.Replace(validScenario, "id: 1\n", "id: 2\n", 1))
+
+	_, err := LoadDir(dir)
+	if !errors.Is(err, ErrDuplicateTitle) {
+		t.Fatalf("ожидалась ErrDuplicateTitle, получено %v", err)
+	}
+	if !strings.Contains(err.Error(), "a.yaml") || !strings.Contains(err.Error(), "b.yaml") {
+		t.Errorf("в ошибке нет обоих файлов: %v", err)
+	}
+}
+
 func TestLoadDir_SortedAndFiltered(t *testing.T) {
 	dir := t.TempDir()
-	tpl := func(id string) string {
-		return `id: ` + id + `
-title: "` + id + `"
+	tpl := func(id int, title string) string {
+		return `id: ` + strconv.Itoa(id) + `
+title: "` + title + `"
+description: "` + title + `"
 inject:
   - type: shell
     target: primary
@@ -533,10 +585,12 @@ detect:
 `
 	}
 	files := map[string]string{
-		"b.yml":        tpl("bbb"),
-		"a.yaml":       tpl("aaa"),
+		// a.yaml идёт раньше по имени, но id 10 больше id 2: список должен
+		// сортироваться по числовому id, а не по имени файла.
+		"b.yml":        tpl(10, "bbb"),
+		"a.yaml":       tpl(2, "aaa"),
 		"README.md":    "не сценарий",
-		".hidden.yaml": tpl("hidden"),
+		".hidden.yaml": tpl(5, "hidden"),
 	}
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
@@ -551,8 +605,8 @@ detect:
 	if len(got) != 2 {
 		t.Fatalf("получено %d сценариев, ожидалось 2", len(got))
 	}
-	if got[0].ID != "aaa" || got[1].ID != "bbb" {
-		t.Errorf("порядок не отсортирован: %s, %s", got[0].ID, got[1].ID)
+	if got[0].ID != 2 || got[1].ID != 10 {
+		t.Errorf("порядок не отсортирован по id: %d, %d", got[0].ID, got[1].ID)
 	}
 }
 

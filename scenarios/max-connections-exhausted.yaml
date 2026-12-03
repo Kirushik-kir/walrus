@@ -21,8 +21,9 @@
 #
 # Детали и обоснование выбора detect - в scenarios/NOTES.md.
 
-id: max-connections-exhausted
-title: "Исчерпание соединений: max_connections снижен и занят"
+id: 3
+title: max-connections-exhausted
+description: "Исчерпание соединений: max_connections снижен и занят"
 
 inject:
   # Ловушка: на Patroni-стенде этого недостаточно (см. шапку файла).

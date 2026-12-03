@@ -12,8 +12,9 @@
 # Почему для долгой транзакции используется shell, а не type=sql, и какой
 # вопрос остаётся архитектору - см. scenarios/NOTES.md.
 
-id: lock-contention
-title: "Зависшие транзакции: блокировка строки в walrus_lock_demo"
+id: 2
+title: lock-contention
+description: "Зависшие транзакции: блокировка строки в walrus_lock_demo"
 
 inject:
   # В seed-данных стенда таблиц нет, поэтому готовим свою.

@@ -209,10 +209,10 @@ func (e *Engine) Run(ctx context.Context) error {
 
 	// Сессия пишется ДО inject: если шаг упадёт или пользователь нажмёт Ctrl+C,
 	// запись останется in_progress -- это и есть "прерванная сессия" для CLI.
-	sessionID, err := e.store.StartSession(e.scenario.ID)
+	sessionID, err := e.store.StartSession(e.scenario.StorageKey())
 	if err != nil {
 		e.setState(StateIdle)
-		return fmt.Errorf("engine: старт сессии %q: %w", e.scenario.ID, err)
+		return fmt.Errorf("engine: старт сессии %q: %w", e.scenario.StorageKey(), err)
 	}
 
 	e.mu.Lock()
@@ -220,7 +220,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.startedAt = time.Now()
 	e.mu.Unlock()
 
-	e.log.Debugf("engine: сессия %d сценария %q начата", sessionID, e.scenario.ID)
+	e.log.Debugf("engine: сессия %d сценария %q начата", sessionID, e.scenario.StorageKey())
 
 	if err := e.runInjectSteps(ctx); err != nil {
 		// Состояние остаётся Injecting: перехода в Detecting не было.
@@ -235,7 +235,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 	if !triggered {
 		// Все detect исчерпали свои Timeout, ни один не сработал.
-		return fmt.Errorf("%w: %q", ErrSymptomNotDetected, e.scenario.ID)
+		return fmt.Errorf("%w: %q", ErrSymptomNotDetected, e.scenario.StorageKey())
 	}
 
 	e.setState(StateDiagnosing)
@@ -300,7 +300,7 @@ func (e *Engine) runResolveSteps(ctx context.Context) error {
 func (e *Engine) waitForSymptom(ctx context.Context) (bool, error) {
 	n := len(e.scenario.Detect)
 	if n == 0 {
-		return false, fmt.Errorf("%w: в сценарии %q нет detect-условий", ErrInvalidArgument, e.scenario.ID)
+		return false, fmt.Errorf("%w: в сценарии %q нет detect-условий", ErrInvalidArgument, e.scenario.StorageKey())
 	}
 
 	parent := ctx
@@ -337,7 +337,7 @@ func (e *Engine) waitForSymptom(ctx context.Context) (bool, error) {
 	select {
 	case idx := <-triggeredCh:
 		triggered = true
-		e.log.Debugf("engine: симптом обнаружен, detect[%d] сценария %q", idx, e.scenario.ID)
+		e.log.Debugf("engine: симптом обнаружен, detect[%d] сценария %q", idx, e.scenario.StorageKey())
 	case <-parent.Done():
 	case <-allDone:
 	}
@@ -538,16 +538,16 @@ func (e *Engine) Finish(ctx context.Context, outcome string) (improved bool, err
 	e.mu.Unlock()
 
 	if outcome == store.StatusSolved {
-		improved, err = e.store.RecordBestTime(e.scenario.ID, seconds, hints)
+		improved, err = e.store.RecordBestTime(e.scenario.StorageKey(), seconds, hints)
 		if err != nil {
 			return false, errors.Join(resolveErr,
-				fmt.Errorf("engine: запись рекорда %q: %w", e.scenario.ID, err))
+				fmt.Errorf("engine: запись рекорда %q: %w", e.scenario.StorageKey(), err))
 		}
 		e.setState(StateSolved)
-		e.log.Debugf("engine: сценарий %q решён за %ds, improved=%v", e.scenario.ID, seconds, improved)
+		e.log.Debugf("engine: сценарий %q решён за %ds, improved=%v", e.scenario.StorageKey(), seconds, improved)
 	} else {
 		e.setState(StateDone)
-		e.log.Debugf("engine: сценарий %q завершён со статусом %q за %ds", e.scenario.ID, outcome, seconds)
+		e.log.Debugf("engine: сценарий %q завершён со статусом %q за %ds", e.scenario.StorageKey(), outcome, seconds)
 	}
 
 	return improved, resolveErr

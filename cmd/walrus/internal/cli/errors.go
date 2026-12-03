@@ -6,7 +6,7 @@ import (
 )
 
 var (
-	// ErrScenarioNotFound - файла сценария нет в --scenarios-dir.
+	// ErrScenarioNotFound - сценарий с таким id/title не найден в --scenarios-dir.
 	ErrScenarioNotFound = errors.New("scenario not found")
 	// ErrNodeNotFound - контейнера нет в карте узлов.
 	ErrNodeNotFound = errors.New("node not found")

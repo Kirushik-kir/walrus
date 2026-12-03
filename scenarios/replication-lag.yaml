@@ -23,8 +23,9 @@
 # 4. detect.timeout ≤ 45s для сценариев с заморозкой walreceiver:
 # wal_sender_timeout=60s рвёт соединение, и симптом исчезает сам.
 
-id: replication-lag
-title: "Репликация зависла: walreceiver остановлен на реплике"
+id: 1
+title: replication-lag
+description: "Репликация зависла: walreceiver остановлен на реплике"
 
 inject:
   - type: shell

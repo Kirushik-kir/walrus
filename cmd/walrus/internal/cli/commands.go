@@ -8,7 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -36,7 +36,7 @@ const (
 )
 
 const (
-	listHeader   = "ID\tTITLE\tBEST"
+	listHeader   = "ID\tTITLE\tDESCRIPTION\tBEST"
 	bestTimeDash = "-"
 )
 
@@ -110,14 +110,14 @@ func newListCommand(opts *rootOptions) *cobra.Command {
 			fmt.Fprintln(tw, listHeader)
 			for _, sc := range scs {
 				best := bestTimeDash
-				bt, err := st.GetBestTime(sc.ID)
+				bt, err := st.GetBestTime(sc.StorageKey())
 				switch {
 				case err == nil && bt != nil:
 					best = fmt.Sprintf("%s (%d подсказок)", formatSeconds(bt.BestSeconds), bt.HintsUsed)
 				case err != nil:
 					return err
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\n", sc.ID, sc.Title, best)
+				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", sc.ID, sc.Title, sc.Description, best)
 			}
 			return tw.Flush()
 		},
@@ -127,8 +127,8 @@ func newListCommand(opts *rootOptions) *cobra.Command {
 // newRunCommand запускает один сценарий.
 func newRunCommand(opts *rootOptions) *cobra.Command {
 	return &cobra.Command{
-		Use:   "run <scenario-id>",
-		Short: "Запустить сценарий",
+		Use:   "run <id|title>",
+		Short: "Запустить сценарий по числовому id или title",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runScenario(cmd.Context(), opts, cmd.OutOrStdout(), args[0])
@@ -176,7 +176,7 @@ func runScenario(ctx context.Context, opts *rootOptions, out io.Writer, id strin
 		return err
 	}
 
-	fmt.Fprintf(out, "\n[%s] обнаружена проблема: %s\n", sc.ID, sc.Title)
+	fmt.Fprintf(out, "\n[%d] %s — обнаружена проблема: %s\n", sc.ID, sc.Title, sc.Description)
 	fmt.Fprintln(out, "Разберитесь со стендом. Команды: hint | done | giveup")
 	return solveLoop(ctx, eng, sc, st, prompt, out)
 }
@@ -261,7 +261,7 @@ func finishSolved(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario
 		fmt.Fprintln(out, "Решено. Новый рекорд!")
 		return nil
 	}
-	if bt, err := st.GetBestTime(sc.ID); err == nil && bt != nil {
+	if bt, err := st.GetBestTime(sc.StorageKey()); err == nil && bt != nil {
 		fmt.Fprintf(out, "Решено. Лучшее время: %s\n", formatSeconds(bt.BestSeconds))
 		return nil
 	}
@@ -370,20 +370,38 @@ func runCompose(ctx context.Context, out io.Writer, args ...string) error {
 	return nil
 }
 
-// loadScenario ищет <id>.yaml, затем <id>.yml.
-func loadScenario(dir, id string) (*scenario.Scenario, error) {
-	for _, ext := range []string{".yaml", ".yml"} {
-		path := filepath.Join(dir, id+ext)
-		sc, err := scenario.Load(path)
-		if err == nil {
-			return sc, nil
-		}
-		if errors.Is(err, scenario.ErrFileNotFound) {
-			continue
-		}
+// loadScenario загружает каталог и находит сценарий по числовому id или title.
+// Имя файла не обязано совпадать с id/title: сценарии ищутся по содержимому.
+func loadScenario(dir, ref string) (*scenario.Scenario, error) {
+	scs, err := scenario.LoadDir(dir)
+	if err != nil {
 		return nil, err
 	}
-	return nil, contextf(ErrScenarioNotFound, "сценарий %q не найден в %s", id, dir)
+	return findScenario(scs, ref)
+}
+
+// findScenario принимает и числовой id (1, 2, ...), и title (replication-lag).
+func findScenario(scs []*scenario.Scenario, ref string) (*scenario.Scenario, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, contextf(ErrScenarioNotFound, "пустой id/title сценария")
+	}
+
+	if id, err := strconv.Atoi(ref); err == nil {
+		for _, sc := range scs {
+			if sc.ID == id {
+				return sc, nil
+			}
+		}
+		return nil, contextf(ErrScenarioNotFound, "сценарий с id %d не найден", id)
+	}
+
+	for _, sc := range scs {
+		if sc.Title == ref {
+			return sc, nil
+		}
+	}
+	return nil, contextf(ErrScenarioNotFound, "сценарий %q не найден (укажите id или title)", ref)
 }
 
 // formatSeconds печатает длительность в человекочитаемом виде.

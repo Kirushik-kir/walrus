@@ -166,8 +166,9 @@ func strPtr(s string) *string { return &s }
 // Checker возвращает что-то отличное от "streaming".
 func testScenario() *scenario.Scenario {
 	return &scenario.Scenario{
-		ID:    "replication-lag",
-		Title: "Репликация отстаёт",
+		ID:          1,
+		Title:       "replication-lag",
+		Description: "Репликация отстаёт",
 		Inject: []scenario.Step{
 			{Type: "shell", Target: "replica", Cmd: "kill -STOP $(pgrep -f walreceiver)"},
 		},
@@ -272,8 +273,8 @@ func TestRun_HappyPath(t *testing.T) {
 	if active == nil {
 		t.Fatal("после Run должна быть активная сессия")
 	}
-	if active.ScenarioID != sc.ID {
-		t.Fatalf("ScenarioID=%q, ожидалось %q", active.ScenarioID, sc.ID)
+	if active.ScenarioID != sc.StorageKey() {
+		t.Fatalf("ScenarioID=%q, ожидалось %q", active.ScenarioID, sc.StorageKey())
 	}
 }
 
@@ -553,15 +554,15 @@ func TestFinish_Solved_SkipsResolveAndRecordsBestTime(t *testing.T) {
 		t.Fatalf("при solved resolve не должен выполняться: %d -> %d вызовов", before, after)
 	}
 
-	best, err := st.GetBestTime(sc.ID)
+	best, err := st.GetBestTime(sc.StorageKey())
 	if err != nil {
 		t.Fatalf("GetBestTime: %v", err)
 	}
 	if best == nil {
 		t.Fatal("рекорд не записан")
 	}
-	if best.ScenarioID != sc.ID {
-		t.Fatalf("ScenarioID=%q, ожидалось %q", best.ScenarioID, sc.ID)
+	if best.ScenarioID != sc.StorageKey() {
+		t.Fatalf("ScenarioID=%q, ожидалось %q", best.ScenarioID, sc.StorageKey())
 	}
 	if best.HintsUsed != 1 {
 		t.Fatalf("HintsUsed=%d, ожидалось 1", best.HintsUsed)

@@ -16,9 +16,10 @@ import (
 )
 
 var (
-	ErrDuplicateID  = errors.New("scenario: повторяющийся id сценария")
-	ErrFileNotFound = errors.New("scenario: файл не найден")
-	ErrValidation   = errors.New("scenario: ошибка валидации")
+	ErrDuplicateID    = errors.New("scenario: повторяющийся id сценария")
+	ErrDuplicateTitle = errors.New("scenario: повторяющееся title сценария")
+	ErrFileNotFound   = errors.New("scenario: файл не найден")
+	ErrValidation     = errors.New("scenario: ошибка валидации")
 )
 
 const (
@@ -32,12 +33,27 @@ const (
 )
 
 type Scenario struct {
-	ID      string   `yaml:"id"`
-	Title   string   `yaml:"title"`
-	Inject  []Step   `yaml:"inject"`
-	Detect  []Detect `yaml:"detect"`
-	Hints   []string `yaml:"hints"`
-	Resolve []Step   `yaml:"resolve"`
+	// ID - стабильный числовой идентификатор для запуска и отображения.
+	// Номера не перенумеровываются при удалении: дырка остаётся, а новый
+	// сценарий получает max(id)+1.
+	ID int `yaml:"id"`
+	// Title - короткое уникальное имя сценария (бывший строковый id).
+	// По нему тоже можно запускать: walrus run replication-lag.
+	Title string `yaml:"title"`
+	// Description - человекочитаемое описание (бывший title).
+	Description string   `yaml:"description"`
+	Inject      []Step   `yaml:"inject"`
+	Detect      []Detect `yaml:"detect"`
+	Hints       []string `yaml:"hints"`
+	Resolve     []Step   `yaml:"resolve"`
+}
+
+// StorageKey - ключ сессий и рекордов в SQLite. Это Title, а не ID:
+// числовой номер удалённого сценария может достаться новому, и тот унаследовал
+// бы чужие рекорды. Title совпадает с прежним строковым id, поэтому история,
+// записанная до перехода на числовые id, продолжает находиться.
+func (s *Scenario) StorageKey() string {
+	return s.Title
 }
 
 type Step struct {
@@ -220,7 +236,8 @@ func LoadDir(dirPath string) ([]*Scenario, error) {
 	sort.Strings(names)
 
 	out := make([]*Scenario, 0, len(names))
-	byID := make(map[string]string, len(names))
+	byID := make(map[int]string, len(names))
+	byTitle := make(map[string]string, len(names))
 	var errs []error
 
 	for _, name := range names {
@@ -234,17 +251,28 @@ func LoadDir(dirPath string) ([]*Scenario, error) {
 
 		if prev, dup := byID[sc.ID]; dup {
 			errs = append(errs, fmt.Errorf(
-				"%w: id %q встречается в %s и в %s", ErrDuplicateID, sc.ID, prev, full,
+				"%w: id %d встречается в %s и в %s", ErrDuplicateID, sc.ID, prev, full,
+			))
+			continue
+		}
+		if prev, dup := byTitle[sc.Title]; dup {
+			errs = append(errs, fmt.Errorf(
+				"%w: title %q встречается в %s и в %s", ErrDuplicateTitle, sc.Title, prev, full,
 			))
 			continue
 		}
 		byID[sc.ID] = full
+		byTitle[sc.Title] = full
 		out = append(out, sc)
 	}
 
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
+
+	// Список и запуск по id должны идти по возрастанию номера, а не по
+	// алфавиту имён файлов. Пропуски (удалённые сценарии) сохраняются.
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
@@ -255,11 +283,16 @@ func (s *Scenario) Validate() error {
 
 	var errs []error
 
-	if strings.TrimSpace(s.ID) == "" {
-		errs = append(errs, errors.New("id: обязательное поле не заполнено"))
+	if s.ID <= 0 {
+		errs = append(errs, fmt.Errorf(
+			"id: должен быть положительным целым числом (1, 2, 3, ...), получено %d", s.ID,
+		))
 	}
 	if strings.TrimSpace(s.Title) == "" {
 		errs = append(errs, errors.New("title: обязательное поле не заполнено"))
+	}
+	if strings.TrimSpace(s.Description) == "" {
+		errs = append(errs, errors.New("description: обязательное поле не заполнено"))
 	}
 	if len(s.Inject) == 0 {
 		errs = append(errs, errors.New("inject: нужен хотя бы один шаг"))
