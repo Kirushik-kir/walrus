@@ -118,6 +118,37 @@ func TestFindScenario_ByIDAndTitle(t *testing.T) {
 	}
 }
 
+func TestFindScenario_Random(t *testing.T) {
+	scs := []*scenario.Scenario{
+		{ID: 1, Title: "replication-lag"},
+		{ID: 2, Title: "lock-contention"},
+	}
+
+	for i := 0; i < 20; i++ {
+		sc, err := findScenario(scs, "random")
+		if err != nil {
+			t.Fatalf("findScenario(random): %v", err)
+		}
+		if sc != scs[0] && sc != scs[1] {
+			t.Fatalf("random вернул сценарий вне списка: %+v", sc)
+		}
+	}
+
+	// Один сценарий - random обязан вернуть именно его.
+	one := scs[:1]
+	sc, err := findScenario(one, "random")
+	if err != nil {
+		t.Fatalf("findScenario(random) с одним сценарием: %v", err)
+	}
+	if sc != one[0] {
+		t.Fatalf("random вернул %+v, ожидался единственный сценарий", sc)
+	}
+
+	if _, err := findScenario(nil, "random"); err == nil {
+		t.Fatal("random без сценариев должен давать ошибку")
+	}
+}
+
 // Отменённый родитель не должен лишать cleanup времени.
 func TestFinishContext_FreshAfterCancel(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -127,8 +128,8 @@ func newListCommand(opts *rootOptions) *cobra.Command {
 // newRunCommand запускает один сценарий.
 func newRunCommand(opts *rootOptions) *cobra.Command {
 	return &cobra.Command{
-		Use:   "run <id|title>",
-		Short: "Запустить сценарий по числовому id или title",
+		Use:   "run <id|title|random>",
+		Short: "Запустить сценарий по id, title или случайный",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runScenario(cmd.Context(), opts, cmd.OutOrStdout(), args[0])
@@ -380,11 +381,19 @@ func loadScenario(dir, ref string) (*scenario.Scenario, error) {
 	return findScenario(scs, ref)
 }
 
-// findScenario принимает и числовой id (1, 2, ...), и title (replication-lag).
+// randomScenarioRef - зарезервированное имя для случайного сценария. Title
+// с таким значением запускается только по числовому id.
+const randomScenarioRef = "random"
+
+// findScenario принимает числовой id (1, 2, ...), title (replication-lag)
+// или random.
 func findScenario(scs []*scenario.Scenario, ref string) (*scenario.Scenario, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return nil, contextf(ErrScenarioNotFound, "пустой id/title сценария")
+	}
+	if ref == randomScenarioRef {
+		return pickRandomScenario(scs)
 	}
 
 	if id, err := strconv.Atoi(ref); err == nil {
@@ -401,7 +410,15 @@ func findScenario(scs []*scenario.Scenario, ref string) (*scenario.Scenario, err
 			return sc, nil
 		}
 	}
-	return nil, contextf(ErrScenarioNotFound, "сценарий %q не найден (укажите id или title)", ref)
+	return nil, contextf(ErrScenarioNotFound, "сценарий %q не найден (укажите id, title или random)", ref)
+}
+
+// pickRandomScenario выбирает один сценарий из загруженного списка.
+func pickRandomScenario(scs []*scenario.Scenario) (*scenario.Scenario, error) {
+	if len(scs) == 0 {
+		return nil, contextf(ErrScenarioNotFound, "нет доступных сценариев для random")
+	}
+	return scs[rand.IntN(len(scs))], nil
 }
 
 // formatSeconds печатает длительность в человекочитаемом виде.
