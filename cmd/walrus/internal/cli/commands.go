@@ -167,24 +167,34 @@ func runScenario(ctx context.Context, opts *rootOptions, out io.Writer, id strin
 	}
 	defer client.Close()
 
-	adapter := newDockerAdapter(client, opts.nodes, debugLogger{w: opts.errOut})
-	eng := engine.New(adapter, adapter, adapter, st, sc, engine.WithLogger(debugLogger{w: opts.errOut}))
+	ui := newProgressUI(out)
+	debugOut := ui.LogWriter(opts.errOut)
+	adapter := newDockerAdapter(client, opts.nodes, debugLogger{w: debugOut})
+	progress := newRunProgress(len(sc.Inject), ui.Redraw)
+	stopProgress := ui.Start(progress.Line)
 
-	if err := eng.Run(ctx); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	eng := engine.New(adapter, adapter, adapter, st, sc,
+		engine.WithLogger(debugLogger{w: debugOut}),
+		engine.WithProgress(progress.Update),
+	)
+
+	runErr := eng.Run(ctx)
+	stopProgress()
+	if runErr != nil {
+		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 			return handleInterrupted(eng, prompt, out)
 		}
-		return err
+		return runErr
 	}
 
 	fmt.Fprintf(out, "\n[%d] %s — обнаружена проблема: %s\n", sc.ID, sc.Title, sc.Description)
 	fmt.Fprintln(out, "Разберитесь со стендом. Команды: hint | done | giveup")
-	return solveLoop(ctx, eng, sc, st, prompt, out)
+	return solveLoop(ctx, eng, sc, st, prompt, out, ui)
 }
 
 // solveLoop - интерактивный цикл решения после обнаружения симптома.
 func solveLoop(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
-	st *store.Store, p *Prompter, out io.Writer) error {
+	st *store.Store, p *Prompter, out io.Writer, ui *progressUI) error {
 
 	for {
 		if ctx.Err() != nil {
@@ -213,13 +223,19 @@ func solveLoop(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
 
 		case cmdDone:
 			timeout := recheckTimeout(sc)
-			fmt.Fprintf(out, "Проверяю симптом (до %s)...\n", timeout)
+			if !ui.Enabled() {
+				fmt.Fprintf(out, "Проверяю симптом (до %s)...\n", timeout)
+			}
+			stopProgress := ui.Start(func(elapsed time.Duration, frame int) string {
+				return recheckLine(elapsed, timeout, frame)
+			})
 			stillBroken, err := eng.Recheck(ctx, timeout)
+			stopProgress()
 			if err != nil {
 				return err
 			}
 			if stillBroken {
-				fmt.Fprintln(out, "Внимание: симптом всё ещё воспроизводится.")
+				fmt.Fprintln(out, "Лёд всё ещё трещит — симптом остался.")
 				force, err := p.AskYesNo("Всё равно засчитать как решённое?", false)
 				if err != nil {
 					return err
@@ -227,6 +243,8 @@ func solveLoop(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
 				if !force {
 					continue
 				}
+			} else {
+				fmt.Fprintln(out, "Полынья затянулась — симптом ушёл.")
 			}
 			return finishSolved(ctx, eng, sc, st, out)
 
@@ -237,7 +255,9 @@ func solveLoop(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
 			if _, err := eng.Finish(fctx, store.StatusGaveUp); err != nil {
 				return err
 			}
-			fmt.Fprintln(out, "Стенд восстановлен, сессия закрыта как gave_up.")
+			fmt.Fprintln(out)
+			fmt.Fprintf(out, "Стенд восстановлен, сессия закрыта как gave_up. Время попытки: %s.\n",
+				formatSeconds(int(eng.Elapsed().Seconds())))
 			return nil
 
 		case cmdQuit:
@@ -264,6 +284,7 @@ func printSolution(out io.Writer, sc *scenario.Scenario) {
 	}
 
 	if len(sc.Resolve) > 0 {
+		fmt.Fprintln(out)
 		fmt.Fprintln(out, "  Команды восстановления (resolve):")
 		for i, step := range sc.Resolve {
 			fmt.Fprintf(out, "  %d. %s -> %s\n", i+1, step.Type, step.Target)
@@ -276,6 +297,7 @@ func printSolution(out io.Writer, sc *scenario.Scenario) {
 			}
 		}
 	}
+	fmt.Fprintln(out)
 }
 
 func finishSolved(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario,
@@ -288,15 +310,18 @@ func finishSolved(ctx context.Context, eng *engine.Engine, sc *scenario.Scenario
 	if err != nil {
 		return err
 	}
+	attempt := formatSeconds(int(eng.Elapsed().Seconds()))
+	fmt.Fprintln(out)
 	if improved {
-		fmt.Fprintln(out, "Решено. Новый рекорд!")
+		fmt.Fprintf(out, "Решено. Новый рекорд! Время попытки: %s.\n", attempt)
 		return nil
 	}
 	if bt, err := st.GetBestTime(sc.StorageKey()); err == nil && bt != nil {
-		fmt.Fprintf(out, "Решено. Лучшее время: %s\n", formatSeconds(bt.BestSeconds))
+		fmt.Fprintf(out, "Решено. Лучшее время: %s. Время попытки: %s.\n",
+			formatSeconds(bt.BestSeconds), attempt)
 		return nil
 	}
-	fmt.Fprintln(out, "Решено.")
+	fmt.Fprintf(out, "Решено. Время попытки: %s.\n", attempt)
 	return nil
 }
 
@@ -327,7 +352,9 @@ func handleInterrupted(eng *engine.Engine, p *Prompter, out io.Writer) error {
 	if _, err := eng.Finish(fctx, store.StatusGaveUp); err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "Стенд восстановлен, сессия закрыта как gave_up.")
+	fmt.Fprintln(out)
+	fmt.Fprintf(out, "Стенд восстановлен, сессия закрыта как gave_up. Время попытки: %s.\n",
+		formatSeconds(int(eng.Elapsed().Seconds())))
 	return nil
 }
 

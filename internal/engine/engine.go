@@ -70,6 +70,23 @@ type nopLogger struct{}
 
 func (nopLogger) Debugf(string, ...any) {}
 
+// ProgressEvent сообщает CLI о смене фазы и текущем inject-шаге. Detect не
+// передаёт проценты: у параллельных детекторов нет общего таймаута.
+type ProgressEvent struct {
+	Stage string
+	Index int
+	Total int
+	Step  scenario.Step
+}
+
+const (
+	ProgressStageInject = "inject"
+	ProgressStageDetect = "detect"
+)
+
+// ProgressFunc получает события прогресса синхронно из Run.
+type ProgressFunc func(ProgressEvent)
+
 // Option -- функциональная опция конструктора.
 type Option func(*Engine)
 
@@ -78,6 +95,15 @@ func WithLogger(l Logger) Option {
 	return func(e *Engine) {
 		if l != nil {
 			e.log = l
+		}
+	}
+}
+
+// WithProgress подключает получателя событий прогресса. nil игнорируется.
+func WithProgress(fn ProgressFunc) Option {
+	return func(e *Engine) {
+		if fn != nil {
+			e.progress = fn
 		}
 	}
 }
@@ -125,6 +151,7 @@ type Engine struct {
 	store    *store.Store
 	scenario *scenario.Scenario
 	log      Logger
+	progress ProgressFunc
 
 	mu            sync.Mutex
 	sessionID     int64
@@ -228,6 +255,9 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 
 	e.setState(StateDetecting)
+	if e.progress != nil {
+		e.progress(ProgressEvent{Stage: ProgressStageDetect})
+	}
 	triggered, err := e.waitForSymptom(ctx)
 	if err != nil {
 		// Отмена извне: сессию не закрываем, оставляем in_progress.
@@ -265,9 +295,18 @@ func (e *Engine) runStep(ctx context.Context, step scenario.Step) error {
 // runInjectSteps -- fail-fast: если стенд сломать не удалось, остальные шаги
 // не выполняем, иначе получим полуразломанный стенд с неясным состоянием.
 func (e *Engine) runInjectSteps(ctx context.Context) error {
+	total := len(e.scenario.Inject)
 	for i, step := range e.scenario.Inject {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if e.progress != nil {
+			e.progress(ProgressEvent{
+				Stage: ProgressStageInject,
+				Index: i + 1,
+				Total: total,
+				Step:  step,
+			})
 		}
 		if err := e.runStep(ctx, step); err != nil {
 			return fmt.Errorf("engine: inject[%d]: %w", i, err)
@@ -445,6 +484,16 @@ func (e *Engine) HintsUsed() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.hintsRevealed
+}
+
+// Elapsed -- время с начала попытки. Нужно CLI для единого итогового формата.
+func (e *Engine) Elapsed() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.startedAt.IsZero() {
+		return 0
+	}
+	return time.Since(e.startedAt)
 }
 
 // Recheck разово прогоняет waitForSymptom с коротким таймаутом: перед принятием
