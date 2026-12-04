@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-unit:
+    name: Lint and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Версия берётся из директивы go в go.mod, без хардкода.
+          go-version-file: go.mod
+          # Встроенный кэш setup-go: модули и build cache.
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt требуется для файлов:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: go build (CGO disabled)
+        run: CGO_ENABLED=0 go build ./...
+
+      - name: go test (race)
+        run: go test ./... -count=1 -race
+
+  # Стенд дорогой: сборка образа 4-6 минут, bootstrap кластера до 2 минут,
+  # integration + e2e по четырём сценариям ещё несколько минут. Поэтому job
+  # запускается только на push в main и вручную, но не на каждый PR.
+  stand-smoke:
+    name: Stand smoke (Docker)
+    needs: lint-and-unit
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build stand image
+        run: docker compose build
+
+      - name: Start stand and wait for healthchecks
+        # --wait использует healthcheck-и из docker-compose.yml: это тот же
+        # механизм ожидания, что и при обычном docker compose up -d.
+        run: docker compose up -d --wait --wait-timeout 300
+
+      - name: Integration tests (Docker client)
+        # Без WALRUS_TEST_NETWORK=1: деструктивный network-тест остаётся
+        # ручным, как и при локальном запуске.
+        run: go test ./internal/docker/... -tags=integration -v -count=1
+
+      - name: Build walrus CLI
+        run: go build -trimpath -o walrus ./cmd/walrus
+
+      - name: Scenario e2e (run -> giveup -> healthy)
+        run: ./scripts/ci/e2e-scenarios.sh
+
+      - name: Stand diagnostics on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail=200
+          docker exec walrus-pg1 patronictl list || true
+
+      - name: Stop stand
+        if: always()
+        run: docker compose down -v
