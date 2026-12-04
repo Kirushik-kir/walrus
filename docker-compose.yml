@@ -190,6 +190,17 @@ services:
     command: ["haproxy"]
     environment:
       WALRUS_ROLE: haproxy
+    #HAProxy резолвит pg1..pg3 в момент старта (server ... check). Если
+    #контейнеры PostgreSQL ещё не созданы, DNS-имена не находятся и
+    #`haproxy -c` завершается с ошибкой — контейнер уходит в рестарт.
+    #depends_on гарантирует, что записи в сети уже есть к моменту старта.
+    depends_on:
+      pg1:
+        condition: service_started
+      pg2:
+        condition: service_started
+      pg3:
+        condition: service_started
     ports:
       - "5000:5000"
       - "5001:5001"
